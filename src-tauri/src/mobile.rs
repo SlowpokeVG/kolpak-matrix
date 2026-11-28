@@ -93,6 +93,22 @@ pub fn kolpak_enter_pip(width: u32, height: u32) -> Result<(), String> {
     )
 }
 
+/// Kolpak: whether a stream plays and its shape, so that leaving the app enters picture in
+/// picture (MainActivity.setStreamPlayingNative).
+#[tauri::command]
+pub fn kolpak_stream_playing(playing: bool, width: u32, height: u32) -> Result<(), String> {
+    let clamp = |v: u32| i32::try_from(v).unwrap_or(0);
+    call_activity_static(
+        "setStreamPlayingNative",
+        jni_sig!("(ZII)V"),
+        &[
+            JValue::Bool(playing),
+            JValue::Int(clamp(width)),
+            JValue::Int(clamp(height)),
+        ],
+    )
+}
+
 /// Kolpak: open Android's settings for the "Background connection" notification channel.
 #[tauri::command]
 pub fn kolpak_open_background_connection_settings() -> Result<(), String> {

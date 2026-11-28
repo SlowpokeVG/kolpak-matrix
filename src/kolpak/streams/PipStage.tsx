@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { borrowPlayer } from './sharedPlayer';
-import { useAndroidPipStage } from './pip';
+import { useAndroidPipStage, useAutoPipReport } from './pip';
 import './stream-dock.css';
 
 // Android picture in picture: the app's window is the floating window, so while it is open
@@ -20,5 +20,6 @@ function Stage() {
 
 export function PipStage() {
   const stage = useAndroidPipStage();
+  useAutoPipReport();
   return stage ? createPortal(<Stage />, document.body) : null;
 }

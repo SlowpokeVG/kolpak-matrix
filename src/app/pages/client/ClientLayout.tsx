@@ -12,6 +12,7 @@ import { LiveSheet, MobileLiveBar } from '../../../kolpak/mobile/MobileLive';
 import { SimpleMainRoom } from '../../../kolpak/simple/SimpleMainRoom';
 import { ShlomoLookSync } from '../../../kolpak/simple/ShlomoLookSync';
 import { PipStage } from '../../../kolpak/streams/PipStage';
+import { MiniPlayer } from '../../../kolpak/streams/MiniPlayer';
 import { isAndroidTauri, isMobileTauri } from '$utils/platform';
 
 type ClientLayoutProps = {
@@ -53,6 +54,7 @@ export function ClientLayout({ nav, children }: ClientLayoutProps) {
       {mobileLive && <MobileLiveBar hidden={fullPageSettings} />}
       {mobileLive && <LiveSheet />}
       {mobileLive && theaterOpen && <Theater stacked />}
+      {mobileLive && <MiniPlayer />}
       <SimpleMainRoom />
       <ShlomoLookSync />
       {isAndroidTauri() && <PipStage />}

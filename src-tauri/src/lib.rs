@@ -535,6 +535,8 @@ pub fn run() {
             #[cfg(target_os = "android")]
             mobile::kolpak_enter_pip,
             #[cfg(target_os = "android")]
+            mobile::kolpak_stream_playing,
+            #[cfg(target_os = "android")]
             mobile::kolpak_open_background_connection_settings,
             #[cfg(all(target_os = "android", feature = "matrix-crypto"))]
             push_keys::kolpak_push_keys_import,

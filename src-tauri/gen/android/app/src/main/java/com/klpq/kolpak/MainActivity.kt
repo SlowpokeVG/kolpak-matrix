@@ -13,6 +13,7 @@ import android.graphics.drawable.ColorDrawable
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.webkit.WebView
@@ -187,6 +188,30 @@ class MainActivity : TauriActivity() {
       .onFailure { android.util.Log.w("KolpakPip", "notify failed: ${it.message}") }
   }
 
+  // Kolpak: a stream is playing (src/kolpak/streams/pip.ts, useAutoPipReport), so leaving
+  // the app takes it into picture in picture. Android 12+ does that itself once the window's
+  // parameters say so (a smooth shrink from the gesture); before 12 it is done here, when
+  // the user leaves for home or recents.
+  override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
+    if (!streamPlaying || isInPictureInPictureMode) return
+    runCatching { enterPictureInPictureMode(pipParams(autoEnter = false)) }
+      .onFailure { android.util.Log.w("KolpakPip", "auto enter failed: ${it.message}") }
+  }
+
+  private fun pipParams(autoEnter: Boolean): PictureInPictureParams {
+    val builder = PictureInPictureParams.Builder().setAspectRatio(streamRatio)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setAutoEnterEnabled(autoEnter)
+    return builder.build()
+  }
+
+  private fun applyAutoPip() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+    runCatching { setPictureInPictureParams(pipParams(autoEnter = streamPlaying)) }
+      .onFailure { android.util.Log.w("KolpakPip", "params failed: ${it.message}") }
+  }
+
   // Entering picture in picture pauses the activity, and WryActivity.onPause pauses the
   // webview with it: no more frames, so the floating window would show a frozen picture of
   // the page. In picture in picture the webview has to keep running; undo that pause.
@@ -290,22 +315,37 @@ class MainActivity : TauriActivity() {
       VoiceService.setTransmitting(transmit)
     }
 
-    // Kolpak: picture in picture for the stream, at the video's own shape (kept inside the
-    // range Android accepts, about 1:2.39 to 2.39:1).
+    // Kolpak: the stream's shape for picture in picture, kept inside the range Android
+    // accepts (about 1:2.39 to 2.39:1).
+    @Volatile private var streamRatio = Rational(16, 9)
+    @Volatile private var streamPlaying = false
+
+    private fun ratioOf(width: Int, height: Int): Rational {
+      val w = if (width > 0) width else 16
+      val h = if (height > 0) height else 9
+      val ratio = (w.toDouble() / h).coerceIn(1 / 2.39, 2.39)
+      return Rational((ratio * 1000).toInt(), 1000)
+    }
+
+    // Kolpak: picture in picture for the stream, at the video's own shape.
     @JvmStatic
     fun enterPipNative(width: Int, height: Int) {
+      streamRatio = ratioOf(width, height)
       val activity = instance ?: return
       activity.runOnUiThread {
-        runCatching {
-          val w = if (width > 0) width else 16
-          val h = if (height > 0) height else 9
-          val ratio = (w.toDouble() / h).coerceIn(1 / 2.39, 2.39)
-          val params = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
-            .build()
-          activity.enterPictureInPictureMode(params)
-        }.onFailure { android.util.Log.w("KolpakPip", "enter failed: ${it.message}") }
+        runCatching { activity.enterPictureInPictureMode(activity.pipParams(autoEnter = streamPlaying)) }
+          .onFailure { android.util.Log.w("KolpakPip", "enter failed: ${it.message}") }
       }
+    }
+
+    // Kolpak: whether a stream plays, and its shape; leaving the app then enters picture in
+    // picture (onUserLeaveHint, or Android 12+'s auto-enter).
+    @JvmStatic
+    fun setStreamPlayingNative(playing: Boolean, width: Int, height: Int) {
+      streamPlaying = playing
+      streamRatio = ratioOf(width, height)
+      val activity = instance ?: return
+      activity.runOnUiThread { activity.applyAutoPip() }
     }
 
     // Kolpak: the system settings page of the notifications plugin's "Background connection"

@@ -44,11 +44,13 @@ export function StreamPicture({ source, live, className }: StreamPictureProps) {
         </button>
       )}
       {showing && player.status === 'loading' && (
-        <span className="kolpak-stream__overlay">tuning in.</span>
+        <span className="kolpak-stream__overlay">
+          {player.reconnecting ? 'lost the signal. reconnecting.' : 'tuning in.'}
+        </span>
       )}
       {showing && player.status === 'error' && (
         <button type="button" className="kolpak-stream__overlay" onClick={stopStream}>
-          lost the signal. click to stop.
+          this player cannot play it. click to stop.
         </button>
       )}
     </div>
