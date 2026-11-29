@@ -138,6 +138,72 @@ impl EncryptionStore {
     }
 }
 
+/// Kolpak: decrypts an attachment piece by piece as it downloads (AES-CTR runs as a stream),
+/// hashing the ciphertext on the way; `verify` says at the end whether it was the file the
+/// sender sent. Played before that is known: see stream.rs.
+pub(super) struct StreamDecryptor {
+    cipher: StreamCipherKind,
+    hasher: Sha256,
+    expected_sha256: Vec<u8>,
+    pub(super) content_type: String,
+}
+
+enum StreamCipherKind {
+    Ctr64(Box<Ctr64BE<Aes256>>),
+    Ctr128(Box<Ctr128BE<Aes256>>),
+}
+
+impl StreamDecryptor {
+    /// Decrypt the next piece of the ciphertext in place.
+    pub(super) fn apply(&mut self, chunk: &mut [u8]) {
+        self.hasher.update(&*chunk);
+        match &mut self.cipher {
+            StreamCipherKind::Ctr64(cipher) => cipher.apply_keystream(chunk),
+            StreamCipherKind::Ctr128(cipher) => cipher.apply_keystream(chunk),
+        }
+    }
+
+    /// Whether the whole ciphertext matched the hash the sender put in the event.
+    pub(super) fn verify(self) -> bool {
+        self.hasher.finalize().as_slice() == self.expected_sha256
+    }
+}
+
+impl EncryptionStore {
+    /// A decryptor for this URL's attachment, if it is encrypted.
+    pub(super) fn stream_decryptor(
+        &self,
+        url: &str,
+    ) -> Result<Option<StreamDecryptor>, StatusCode> {
+        let params = self
+            .entries
+            .read()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .get(url)
+            .cloned();
+        let Some(params) = params else {
+            return Ok(None);
+        };
+        let cipher = match params.counter_length {
+            64 => StreamCipherKind::Ctr64(Box::new(Ctr64BE::<Aes256>::new(
+                (&params.key).into(),
+                (&params.iv).into(),
+            ))),
+            128 => StreamCipherKind::Ctr128(Box::new(Ctr128BE::<Aes256>::new(
+                (&params.key).into(),
+                (&params.iv).into(),
+            ))),
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
+        Ok(Some(StreamDecryptor {
+            cipher,
+            hasher: Sha256::new(),
+            expected_sha256: params.expected_sha256,
+            content_type: params.content_type,
+        }))
+    }
+}
+
 pub(super) fn normalize_key(url: &str) -> String {
     if MEDIA_PROTOCOL_PREFIXES
         .iter()
@@ -248,5 +314,55 @@ mod tests {
         ] {
             assert_eq!(normalize_key(&input), bare);
         }
+    }
+
+    #[test]
+    fn streaming_decryption_matches_decrypting_the_whole_file() {
+        use aes::cipher::{KeyIvInit, StreamCipher};
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+
+        let key = [7_u8; 32];
+        let iv = [0_u8; 16];
+        let plaintext: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
+        let mut ciphertext = plaintext.clone();
+        ctr::Ctr64BE::<aes::Aes256>::new((&key).into(), (&iv).into())
+            .apply_keystream(&mut ciphertext);
+        let hash = Sha256::digest(&ciphertext);
+
+        let store = EncryptionStore::default();
+        let url = "https://hs.example/_matrix/client/v1/media/download/example.org/abc";
+        store
+            .register(
+                url,
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key),
+                &base64::engine::general_purpose::STANDARD_NO_PAD.encode(iv),
+                &base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash),
+                "v2",
+                "video/mp4".into(),
+            )
+            .expect("register");
+        let key_url = normalize_key(url);
+
+        // Uneven pieces, as a download hands them over.
+        let mut decryptor = store
+            .stream_decryptor(&key_url)
+            .expect("lookup")
+            .expect("encrypted");
+        let mut out = Vec::new();
+        for piece in ciphertext.chunks(7_777) {
+            let mut piece = piece.to_vec();
+            decryptor.apply(&mut piece);
+            out.extend_from_slice(&piece);
+        }
+        assert_eq!(out, plaintext);
+        assert!(decryptor.verify());
+
+        // A changed byte decrypts to garbage there and fails the check at the end.
+        let mut tampered = store.stream_decryptor(&key_url).unwrap().unwrap();
+        let mut copy = ciphertext.clone();
+        copy[1234] ^= 1;
+        tampered.apply(&mut copy);
+        assert!(!tampered.verify());
     }
 }

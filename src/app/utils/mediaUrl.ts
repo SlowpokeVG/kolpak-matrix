@@ -103,6 +103,15 @@ export const prepareLoopbackMedia = async (source: string): Promise<string> => {
   return invoke<string>('prepare_loopback_media', { url: source });
 };
 
+/**
+ * Kolpak: a loopback URL that starts playing before the file has downloaded (the app's
+ * media_protocol/stream.rs); the whole-file path where streaming does not apply.
+ */
+export const prepareLoopbackStream = async (source: string): Promise<string> => {
+  if (!isTauri()) return source;
+  return invoke<string>('prepare_loopback_stream', { url: source });
+};
+
 // Awaited by the caller's own load so an element's src never changes mid-flight. An image
 // renders from the custom protocol too, so a loopback failure costs caching, not the image.
 export const prepareLoopbackImageSource = async (source: string): Promise<string> => {

@@ -9,6 +9,7 @@ use std::{
         Arc, RwLock,
     },
     thread,
+    time::Duration,
 };
 
 use sha2::{Digest, Sha256};
@@ -16,6 +17,10 @@ use tauri::http::{header, Response, StatusCode};
 
 use super::response::is_webview_origin;
 use super::session::MediaSession;
+use super::stream::{Progress, Wait};
+
+/// How long a reader waits for the next bytes of a growing file before giving up.
+const GROWING_READ_WAIT: Duration = Duration::from_secs(60);
 
 type Routes = Arc<RwLock<HashMap<String, CachedMedia>>>;
 
@@ -36,6 +41,8 @@ struct ActiveListener {
 struct CachedMedia {
     path: PathBuf,
     content_type: String,
+    /// Kolpak: set while the file is still downloading (stream.rs).
+    progress: Option<Arc<Progress>>,
 }
 
 // iOS reclaims a listening socket while suspended: the descriptor still looks valid but every
@@ -149,6 +156,7 @@ impl LoopbackMediaServer {
         cache_key: &str,
         path: PathBuf,
         content_type: &str,
+        progress: Option<Arc<Progress>>,
     ) -> Response<Vec<u8>> {
         let capability = capability(session, cache_key);
         let Some(origin) = self.origin() else {
@@ -160,6 +168,7 @@ impl LoopbackMediaServer {
                 CachedMedia {
                     path,
                     content_type: content_type.to_owned(),
+                    progress,
                 },
             );
         }
@@ -191,6 +200,19 @@ fn serve(mut stream: TcpStream, routes: Arc<RwLock<HashMap<String, CachedMedia>>
         let _ = write_status(&mut stream, 400, "Bad Request", &[]);
         return;
     };
+    // Kolpak: a fetch() with a Range header (the video probe) asks first.
+    if method == "OPTIONS" {
+        let mut headers = vec![("Content-Length", "0".to_owned())];
+        if let Some(origin) = origin.filter(|origin| is_webview_origin(origin)) {
+            headers.push(("Access-Control-Allow-Origin", origin));
+            headers.push(("Access-Control-Allow-Methods", "GET, HEAD".to_owned()));
+            headers.push(("Access-Control-Allow-Headers", "Range".to_owned()));
+            headers.push(("Access-Control-Max-Age", "86400".to_owned()));
+            headers.push(("Vary", "Origin".to_owned()));
+        }
+        let _ = write_status(&mut stream, 204, "No Content", &headers);
+        return;
+    }
     if method != "GET" && method != "HEAD" {
         let _ = write_status(&mut stream, 405, "Method Not Allowed", &[]);
         return;
@@ -207,9 +229,16 @@ fn serve(mut stream: TcpStream, routes: Arc<RwLock<HashMap<String, CachedMedia>>
         let _ = write_status(&mut stream, 404, "Not Found", &[]);
         return;
     };
-    let Ok(total) = file.metadata().map(|metadata| metadata.len()) else {
-        let _ = write_status(&mut stream, 500, "Internal Server Error", &[]);
-        return;
+    // A growing file is as long as the download says it will be.
+    let total = match &media.progress {
+        Some(progress) => progress.total(),
+        None => match file.metadata().map(|metadata| metadata.len()) {
+            Ok(total) => total,
+            Err(_) => {
+                let _ = write_status(&mut stream, 500, "Internal Server Error", &[]);
+                return;
+            }
+        },
     };
     let selection = range.as_deref().and_then(|value| parse_range(value, total));
     if range.is_some() && selection.is_none() {
@@ -252,6 +281,16 @@ fn serve(mut stream: TcpStream, routes: Arc<RwLock<HashMap<String, CachedMedia>>
     {
         return;
     }
+    match &media.progress {
+        Some(progress) => {
+            let _reader = progress.reader();
+            copy_growing(&mut file, &mut stream, progress, start, end);
+        }
+        None => copy_range(&mut file, &mut stream, start, length),
+    }
+}
+
+fn copy_range(file: &mut File, stream: &mut TcpStream, start: u64, length: u64) {
     if file.seek(SeekFrom::Start(start)).is_err() {
         return;
     }
@@ -266,6 +305,42 @@ fn serve(mut stream: TcpStream, routes: Arc<RwLock<HashMap<String, CachedMedia>>
             return;
         }
         left -= read as u64;
+    }
+}
+
+/// Kolpak: bytes `start..=end` of a file that is still being written, each part as soon as
+/// the download has it. Gives up (closing the connection) if the download fails or stalls.
+fn copy_growing(
+    file: &mut File,
+    stream: &mut TcpStream,
+    progress: &Progress,
+    start: u64,
+    end: u64,
+) {
+    let mut position = start;
+    let mut buffer = [0_u8; 64 * 1024];
+    while position <= end {
+        let available = match progress.wait_for(position, GROWING_READ_WAIT) {
+            Wait::Ready(written) => written,
+            Wait::Failed | Wait::TimedOut => return,
+        };
+        if file.seek(SeekFrom::Start(position)).is_err() {
+            return;
+        }
+        let upto = available.min(end + 1);
+        while position < upto {
+            let want = (upto - position).min(buffer.len() as u64) as usize;
+            let Ok(read) = file.read(&mut buffer[..want]) else {
+                return;
+            };
+            if read == 0 {
+                break;
+            }
+            if stream.write_all(&buffer[..read]).is_err() {
+                return;
+            }
+            position += read as u64;
+        }
     }
 }
 
@@ -380,7 +455,7 @@ mod tests {
         let file = std::env::temp_dir().join("sable-loopback-rebind-test.bin");
         std::fs::write(&file, b"media").expect("loopback test fixture");
 
-        let before = server.redirect_response(&session, "key", file.clone(), "image/png");
+        let before = server.redirect_response(&session, "key", file.clone(), "image/png", None);
         let first_location = before
             .headers()
             .get(header::LOCATION)
@@ -393,7 +468,7 @@ mod tests {
         let next_origin = server.origin().expect("origin after rebind");
         assert!(!server.ensure_live().expect("ensure_live"));
 
-        let after = server.redirect_response(&session, "key", file, "image/png");
+        let after = server.redirect_response(&session, "key", file, "image/png", None);
         let second_location = after
             .headers()
             .get(header::LOCATION)
@@ -446,5 +521,113 @@ mod tests {
         }
         assert!(!is_webview_origin("https://evil.example.org"));
         assert!(!is_webview_origin("null"));
+    }
+
+    fn request(location: &str, raw_headers: &str) -> String {
+        let address = location
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .expect("address")
+            .to_owned();
+        let path = location.rsplit('/').next().expect("capability").to_owned();
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream
+            .write_all(format!("GET /{path} HTTP/1.1\r\n{raw_headers}\r\n").as_bytes())
+            .expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read");
+        response
+    }
+
+    #[test]
+    fn a_growing_file_is_served_as_it_arrives() {
+        let server = LoopbackMediaServer::start().expect("loopback test server");
+        let session = MediaSession {
+            origin: "https://matrix.example.org".into(),
+            token: "token".into(),
+            scope: "@alice:example.org".into(),
+            generation: 0,
+        };
+        let file = std::env::temp_dir().join("kolpak-loopback-growing-test.bin");
+        std::fs::write(&file, b"0123456789").expect("fixture");
+        let progress = Arc::new(Progress::new(30));
+        progress.advance(10);
+
+        let response = server.redirect_response(
+            &session,
+            "growing",
+            file.clone(),
+            "video/mp4",
+            Some(Arc::clone(&progress)),
+        );
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("location")
+            .to_owned();
+
+        let reader_location = location.clone();
+        let reader = thread::spawn(move || request(&reader_location, "Range: bytes=5-29\r\n"));
+        thread::sleep(Duration::from_millis(50));
+        let mut handle = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .expect("append");
+        handle.write_all(b"abcdefghij").expect("more");
+        progress.advance(20);
+        thread::sleep(Duration::from_millis(30));
+        handle.write_all(b"ABCDEFGHIJ").expect("rest");
+        progress.advance(30);
+        progress.finish(true);
+
+        let response = reader.join().expect("reader");
+        assert!(response.starts_with("HTTP/1.1 206"), "{response}");
+        assert!(response.contains("Content-Range: bytes 5-29/30"));
+        assert!(
+            response.ends_with("56789abcdefghijABCDEFGHIJ"),
+            "{response}"
+        );
+
+        // A failed download ends the reader instead of leaving it hanging.
+        let failed = Arc::new(Progress::new(30));
+        failed.advance(10);
+        std::fs::write(&file, b"0123456789").expect("fixture");
+        let response = server.redirect_response(
+            &session,
+            "failed",
+            file.clone(),
+            "video/mp4",
+            Some(Arc::clone(&failed)),
+        );
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("location")
+            .to_owned();
+        let reader = thread::spawn(move || request(&location, ""));
+        thread::sleep(Duration::from_millis(30));
+        failed.finish(false);
+        let response = reader.join().expect("reader");
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.ends_with("0123456789"));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn a_range_preflight_is_answered_for_the_webview() {
+        let server = LoopbackMediaServer::start().expect("loopback test server");
+        let origin = server.origin().expect("origin");
+        let mut stream = TcpStream::connect(origin.trim_start_matches("http://")).expect("connect");
+        stream
+            .write_all(b"OPTIONS /abc HTTP/1.1\r\nOrigin: tauri://localhost\r\n\r\n")
+            .expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read");
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        assert!(response.contains("Access-Control-Allow-Headers: Range"));
+        assert!(response.contains("Access-Control-Allow-Origin: tauri://localhost"));
     }
 }

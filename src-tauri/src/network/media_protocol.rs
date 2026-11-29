@@ -20,6 +20,7 @@ mod loopback;
 pub const LOOPBACK_REBOUND_EVENT: &str = "sable-media://loopback-rebound";
 mod response;
 mod session;
+mod stream;
 
 use crypto::EncryptionStore;
 use lane::{LanePermit, LifoLane};
@@ -29,6 +30,7 @@ use response::{
     session_unavailable_response, sniff_media_content_type,
 };
 use session::{MediaSession, SessionStore};
+use stream::{Phase, Progress};
 use tauri_plugin_http::reqwest::{
     header::{AUTHORIZATION, CONTENT_TYPE},
     Client, Url,
@@ -69,6 +71,17 @@ pub struct MediaSessionState {
     cache_miss_gates: Mutex<HashMap<String, Weak<AsyncMutex<Option<FetchResult>>>>>,
     negative_cache: Mutex<HashMap<String, (StatusCode, Instant)>>,
     loopback: Option<LoopbackMediaServer>,
+    /// Kolpak: downloads being played while they run (prepare_loopback_stream), by cache key.
+    streams: Arc<StreamRegistry>,
+}
+
+type StreamRegistry = Mutex<HashMap<String, Arc<StreamEntry>>>;
+
+/// Kolpak: a download the loopback server is serving while it grows.
+struct StreamEntry {
+    progress: Arc<Progress>,
+    path: PathBuf,
+    content_type: String,
 }
 
 impl Default for MediaSessionState {
@@ -82,6 +95,7 @@ impl Default for MediaSessionState {
             cache_miss_gates: Mutex::new(HashMap::new()),
             negative_cache: Mutex::new(HashMap::new()),
             loopback: LoopbackMediaServer::start().ok(),
+            streams: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -296,6 +310,265 @@ pub async fn prepare_loopback_media<R: Runtime>(
         .ok_or_else(|| "loopback media server unavailable".to_owned())
 }
 
+/// Kolpak: like `prepare_loopback_media`, but for a video that should start playing before
+/// it has downloaded (stream.rs). Falls back to the whole-file path when the file is already
+/// cached, the server sends no length, or there is no loopback server.
+#[tauri::command]
+pub async fn prepare_loopback_stream<R: Runtime>(
+    app: AppHandle<R>,
+    url: String,
+) -> Result<String, String> {
+    let uri = url.parse::<Uri>().map_err(|err| err.to_string())?;
+    match start_stream(&app, &uri).await {
+        Ok(Some(location)) => Ok(location),
+        Ok(None) => prepare_loopback_media(app, url).await,
+        Err(status) => Err(status.to_string()),
+    }
+}
+
+/// Stop reading a download nobody has been playing for this long.
+const STREAM_ABANDON_AFTER: Duration = Duration::from_secs(30);
+/// How often a quiet download looks whether it was abandoned.
+const STREAM_IDLE_CHECK: Duration = Duration::from_secs(5);
+
+fn location_of(response: &Response<Vec<u8>>) -> Option<String> {
+    response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+async fn start_stream<R: Runtime>(
+    app: &AppHandle<R>,
+    uri: &Uri,
+) -> Result<Option<String>, StatusCode> {
+    let state = app.state::<MediaSessionState>();
+    let Some(loopback) = &state.loopback else {
+        return Ok(None);
+    };
+    let Some(target) = resolve_target(app, uri).await? else {
+        return Ok(None);
+    };
+    if loopback.ensure_live().unwrap_or(false) {
+        let _ = app.emit(LOOPBACK_REBOUND_EVENT, ());
+    }
+    start_stream_for(&state, target).await
+}
+
+/// The part of `start_stream` that needs no app handle (and so can be tested on its own).
+async fn start_stream_for(
+    state: &MediaSessionState,
+    target: Target,
+) -> Result<Option<String>, StatusCode> {
+    let Some(loopback) = &state.loopback else {
+        return Ok(None);
+    };
+    let key = target.key.clone();
+    let body_path = target.dir.join(&key);
+    let content_type_path = target.dir.join(format!("{key}.ct"));
+    let temp_body_path = target.temp_dir.join(&key);
+    let temp_content_type_path = target.temp_dir.join(format!("{key}.ct"));
+
+    // One start at a time per file: a second player joins the first one's download.
+    let gate = state.cache_miss_gate(&key)?;
+    let _gate = gate.lock().await;
+
+    // Already downloaded: the whole-file path serves it at once.
+    if read_content_type(body_path, content_type_path)
+        .await
+        .is_some()
+        || read_content_type(temp_body_path.clone(), temp_content_type_path.clone())
+            .await
+            .is_some()
+    {
+        return Ok(None);
+    }
+
+    let running = state
+        .streams
+        .lock()
+        .ok()
+        .and_then(|streams| streams.get(&key).cloned())
+        .filter(|entry| entry.progress.phase() == Phase::Running);
+    if let Some(entry) = running {
+        let response = loopback.redirect_response(
+            &target.session,
+            &key,
+            entry.path.clone(),
+            &entry.content_type,
+            Some(Arc::clone(&entry.progress)),
+        );
+        return Ok(location_of(&response));
+    }
+
+    let mut upstream = state
+        .client()
+        .get(target.media_url.clone())
+        .header(AUTHORIZATION, format!("Bearer {}", target.session.token))
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if !upstream.status().is_success() {
+        // The whole-file path knows how to wait for a refreshed session.
+        return Ok(None);
+    }
+    let Some(total) = upstream.content_length().filter(|total| *total > 0) else {
+        return Ok(None);
+    };
+    let mut decryptor = state
+        .encryption
+        .stream_decryptor(target.media_url.as_str())?;
+    let upstream_type = normalize_content_type(
+        upstream
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+    );
+
+    // The first piece, to know what kind of file an encrypted one is.
+    let mut first = upstream
+        .chunk()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .map(|bytes| bytes.to_vec())
+        .unwrap_or_default();
+    if let Some(decryptor) = decryptor.as_mut() {
+        decryptor.apply(&mut first);
+    }
+    let declared = decryptor
+        .as_ref()
+        .map(|decryptor| decryptor.content_type.clone())
+        .unwrap_or(upstream_type);
+    let content_type = if declared.is_empty() || declared == "application/octet-stream" {
+        sniff_media_content_type(&first)
+            .map(str::to_owned)
+            .unwrap_or(declared)
+    } else {
+        declared
+    };
+
+    tokio::fs::create_dir_all(&target.temp_dir)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut file = tokio::fs::File::create(&temp_body_path)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, &first)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let progress = Arc::new(Progress::new(total));
+    progress.advance(first.len() as u64);
+    if let Ok(mut streams) = state.streams.lock() {
+        streams.insert(
+            key.clone(),
+            Arc::new(StreamEntry {
+                progress: Arc::clone(&progress),
+                path: temp_body_path.clone(),
+                content_type: content_type.clone(),
+            }),
+        );
+    }
+    tauri::async_runtime::spawn(run_stream(
+        Arc::clone(&state.streams),
+        key.clone(),
+        upstream,
+        file,
+        decryptor,
+        Arc::clone(&progress),
+        StreamFiles {
+            body: temp_body_path.clone(),
+            content_type: temp_content_type_path,
+            dir: target.temp_dir.clone(),
+        },
+        content_type.clone(),
+        first.len() as u64,
+    ));
+
+    let response = loopback.redirect_response(
+        &target.session,
+        &key,
+        temp_body_path,
+        &content_type,
+        Some(progress),
+    );
+    Ok(location_of(&response))
+}
+
+struct StreamFiles {
+    body: PathBuf,
+    content_type: PathBuf,
+    dir: PathBuf,
+}
+
+/// The rest of a streamed download. On success the file becomes an ordinary cache entry
+/// (its `.ct` written); on failure, a hash mismatch or abandonment it is deleted.
+#[allow(clippy::too_many_arguments)]
+async fn run_stream(
+    registry: Arc<StreamRegistry>,
+    key: String,
+    mut upstream: tauri_plugin_http::reqwest::Response,
+    mut file: tokio::fs::File,
+    mut decryptor: Option<crypto::StreamDecryptor>,
+    progress: Arc<Progress>,
+    files: StreamFiles,
+    content_type: String,
+    mut written: u64,
+) {
+    let complete = loop {
+        match tokio::time::timeout(STREAM_IDLE_CHECK, upstream.chunk()).await {
+            Err(_) => {}
+            Ok(Ok(Some(bytes))) => {
+                let mut piece = bytes.to_vec();
+                if let Some(decryptor) = decryptor.as_mut() {
+                    decryptor.apply(&mut piece);
+                }
+                if tokio::io::AsyncWriteExt::write_all(&mut file, &piece)
+                    .await
+                    .is_err()
+                {
+                    break false;
+                }
+                written += piece.len() as u64;
+                progress.advance(written);
+            }
+            Ok(Ok(None)) => break written == progress.total(),
+            Ok(Err(_)) => break false,
+        }
+        if progress
+            .idle_for()
+            .is_some_and(|idle| idle >= STREAM_ABANDON_AFTER)
+        {
+            log::info!("[sable-media] stream abandoned after {written} bytes");
+            break false;
+        }
+    };
+    let flushed = complete && tokio::io::AsyncWriteExt::flush(&mut file).await.is_ok();
+    drop(file);
+    let verified = flushed && decryptor.is_none_or(crypto::StreamDecryptor::verify);
+    let stored = verified
+        && tokio::fs::write(&files.content_type, &content_type)
+            .await
+            .is_ok();
+    if stored {
+        let dir = files.dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            evict_directory_if_due(&dir, MAX_TEMP_CACHE_BYTES);
+        })
+        .await;
+    } else {
+        if complete && !verified {
+            log::warn!("[sable-media] streamed attachment failed its hash check; dropped");
+        }
+        let _ = tokio::fs::remove_file(&files.body).await;
+    }
+    progress.finish(stored);
+    if let Ok(mut streams) = registry.lock() {
+        streams.remove(&key);
+    }
+}
+
 fn media_session_marker(uri: &Uri) -> Result<Option<String>, StatusCode> {
     let Some(query) = uri.query() else {
         return Ok(None);
@@ -395,7 +668,13 @@ async fn handle_request<R: Runtime>(
             if loopback.ensure_live().unwrap_or(false) {
                 let _ = app.emit(LOOPBACK_REBOUND_EVENT, ());
             }
-            return Ok(loopback.redirect_response(&session, &cache_key, disk_path, &content_type));
+            return Ok(loopback.redirect_response(
+                &session,
+                &cache_key,
+                disk_path,
+                &content_type,
+                None,
+            ));
         }
     }
 
@@ -412,7 +691,47 @@ async fn handle_request<R: Runtime>(
     }
 }
 
+/// The checked parts of a media request: whose session, which upstream URL, where it caches.
+struct Target {
+    session: MediaSession,
+    media_url: Url,
+    key: String,
+    dir: PathBuf,
+    temp_dir: PathBuf,
+}
+
 async fn resolve_media<R: Runtime>(app: &AppHandle<R>, uri: &Uri) -> Result<Resolved, StatusCode> {
+    let Some(Target {
+        session,
+        media_url,
+        key,
+        dir,
+        temp_dir,
+    }) = resolve_target(app, uri).await?
+    else {
+        return Ok(Resolved::SessionUnavailable);
+    };
+    let state = app.state::<MediaSessionState>();
+
+    let (content_type, in_memory_body, disk_path) =
+        ensure_cached(&state, &session, &key, media_url, dir, temp_dir).await?;
+
+    Ok(Resolved::Ready(
+        session,
+        ResolvedMedia {
+            cache_key: key,
+            content_type,
+            in_memory_body,
+            disk_path,
+        },
+    ))
+}
+
+/// None while there is no session yet.
+async fn resolve_target<R: Runtime>(
+    app: &AppHandle<R>,
+    uri: &Uri,
+) -> Result<Option<Target>, StatusCode> {
     let target = percent_encoding::percent_decode_str(uri.path().trim_start_matches('/'))
         .decode_utf8()
         .map_err(|_| StatusCode::BAD_REQUEST)?
@@ -420,7 +739,7 @@ async fn resolve_media<R: Runtime>(app: &AppHandle<R>, uri: &Uri) -> Result<Reso
 
     let state = app.state::<MediaSessionState>();
     let Some(session) = state.wait_for_session().await else {
-        return Ok(Resolved::SessionUnavailable);
+        return Ok(None);
     };
 
     let mut media_url = Url::parse(&target).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -450,18 +769,13 @@ async fn resolve_media<R: Runtime>(app: &AppHandle<R>, uri: &Uri) -> Result<Reso
     let dir = cache_dir(app).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let temp_dir = temp_cache_dir(app).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let (content_type, in_memory_body, disk_path) =
-        ensure_cached(&state, &session, &key, media_url, dir, temp_dir).await?;
-
-    Ok(Resolved::Ready(
+    Ok(Some(Target {
         session,
-        ResolvedMedia {
-            cache_key: key,
-            content_type,
-            in_memory_body,
-            disk_path,
-        },
-    ))
+        media_url,
+        key,
+        dir,
+        temp_dir,
+    }))
 }
 
 #[cfg(desktop)]
@@ -1636,5 +1950,148 @@ mod tests {
     fn real_content_types_are_kept_and_trimmed() {
         assert_eq!(normalize_content_type(Some("video/webm")), "video/webm");
         assert_eq!(normalize_content_type(Some("  video/mp4 ")), "video/mp4");
+    }
+
+    /// Kolpak: a streamed download against a real homeserver, plain and encrypted. The
+    /// loopback server hands out a range from the middle of the file and then all of it,
+    /// decrypted, exactly as uploaded.
+    /// `KOLPAK_TEST_HOMESERVER=http://127.0.0.1:8008 cargo test streams_a_file -- --ignored`
+    /// (a Synapse with open registration).
+    #[tokio::test]
+    #[ignore = "needs a homeserver with open registration"]
+    async fn streams_a_file_from_a_real_homeserver() {
+        use aes::cipher::{KeyIvInit, StreamCipher};
+        use base64::Engine;
+        use sha2::Digest;
+
+        let homeserver = std::env::var("KOLPAK_TEST_HOMESERVER").unwrap();
+        let http = tauri_plugin_http::reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let registered: serde_json::Value = serde_json::from_str(
+            &http
+                .post(format!("{homeserver}/_matrix/client/v3/register"))
+                .header("Content-Type", "application/json")
+                .body(
+                    serde_json::json!({
+                        "username": format!("streamer{tag}"),
+                        "password": "pass-word-1",
+                        "auth": { "type": "m.login.dummy" },
+                    })
+                    .to_string(),
+                )
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let token = registered["access_token"].as_str().unwrap().to_owned();
+        let user_id = registered["user_id"].as_str().unwrap().to_owned();
+
+        let plain: Vec<u8> = (0..3_000_000_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let key = [9_u8; 32];
+        let iv = [0_u8; 16];
+        let mut ciphertext = plain.clone();
+        ctr::Ctr64BE::<aes::Aes256>::new((&key).into(), (&iv).into())
+            .apply_keystream(&mut ciphertext);
+        let sha = sha2::Sha256::digest(&ciphertext);
+
+        let origin = Url::parse(&homeserver)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        for (upload, encrypted) in [(plain.clone(), false), (ciphertext, true)] {
+            let uploaded: serde_json::Value = serde_json::from_str(
+                &http
+                    .post(format!("{homeserver}/_matrix/media/v3/upload"))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/octet-stream")
+                    .body(upload)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let mxc = uploaded["content_uri"].as_str().unwrap();
+            let (server, id) = mxc.trim_start_matches("mxc://").split_once('/').unwrap();
+            let media_url = Url::parse(&format!(
+                "{homeserver}/_matrix/client/v1/media/download/{server}/{id}"
+            ))
+            .unwrap();
+
+            let state = MediaSessionState::default();
+            state
+                .set_session(MediaSession {
+                    origin: origin.clone(),
+                    token: token.clone(),
+                    scope: user_id.clone(),
+                    generation: 0,
+                })
+                .unwrap();
+            if encrypted {
+                state
+                    .encryption
+                    .register(
+                        media_url.as_str(),
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key),
+                        &base64::engine::general_purpose::STANDARD_NO_PAD.encode(iv),
+                        &base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha),
+                        "v2",
+                        "video/mp4".into(),
+                    )
+                    .unwrap();
+            }
+            let base = std::env::temp_dir().join(format!("kolpak-stream-test-{tag}-{encrypted}"));
+            let target = super::Target {
+                session: state.session().unwrap(),
+                key: cache_key(&user_id, media_url.as_str()),
+                media_url,
+                dir: base.join("persistent"),
+                temp_dir: base.join("temp"),
+            };
+            let location = super::start_stream_for(&state, target)
+                .await
+                .unwrap()
+                .expect("streamed");
+
+            let part = http
+                .get(&location)
+                .header("Range", "bytes=1000000-1000999")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(part.status().as_u16(), 206, "encrypted={encrypted}");
+            let part = part.bytes().await.unwrap();
+            assert_eq!(
+                &part[..],
+                &plain[1_000_000..1_001_000],
+                "encrypted={encrypted}"
+            );
+
+            let whole = http
+                .get(&location)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(whole.len(), plain.len(), "encrypted={encrypted}");
+            assert!(whole[..] == plain[..], "encrypted={encrypted}");
+            let _ = fs::remove_dir_all(base);
+        }
     }
 }
