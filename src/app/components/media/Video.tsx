@@ -1,12 +1,20 @@
 import type { VideoHTMLAttributes } from 'react';
 import { forwardRef, useEffect, useRef } from 'react';
 import classNames from 'classnames';
+import { BLANK_POSTER } from '$utils/videoFrame';
 import * as css from './media.css';
 
+// Kolpak: a poster always, so the webview's own placeholder (a grey box with a stretched
+// play icon on Android) never shows; the element's background shows instead.
 export const Video = forwardRef<HTMLVideoElement, VideoHTMLAttributes<HTMLVideoElement>>(
-  ({ className, ...props }, ref) => (
+  ({ className, poster, ...props }, ref) => (
     // oxlint-disable-next-line jsx-a11y/media-has-caption
-    <video className={classNames(css.Video, className)} {...props} ref={ref} />
+    <video
+      className={classNames(css.Video, className)}
+      poster={poster ?? BLANK_POSTER}
+      {...props}
+      ref={ref}
+    />
   )
 );
 

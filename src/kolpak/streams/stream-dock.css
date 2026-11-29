@@ -85,6 +85,10 @@
     position: relative;
     aspect-ratio: 16 / 9;
     background: #000000;
+    /* Kolpak: a still of the live stream before it plays (peek.ts), set inline. */
+    background-size: contain;
+    background-position: center;
+    background-repeat: no-repeat;
     border: 2px solid var(--kolpak-line, transparent);
     box-sizing: border-box;
     overflow: hidden;

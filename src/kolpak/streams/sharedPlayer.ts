@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore, type RefObject } from 'react';
 import { attachStream } from './player';
 import type { StreamSource } from './stats';
 import { readStreamVolume, saveStreamVolume } from './streamStore';
+import { BLANK_POSTER } from '$utils/videoFrame';
 
 // One player for the whole app (AI/SPEC.md §6): a single <video> that is moved between the
 // dock and theater mode instead of being reloaded. Whichever view is on screen hosts it.
@@ -68,6 +69,8 @@ function element(): HTMLVideoElement {
     const created = document.createElement('video');
     created.className = 'kolpak-stream__video';
     created.playsInline = true;
+    // Kolpak: no webview placeholder (a grey box with a play icon on Android) while loading.
+    created.poster = BLANK_POSTER;
     created.addEventListener('playing', () => {
       if (!snapshot.sourceKey) return;
       attempts = 0;

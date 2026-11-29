@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import { playStream, sourceKeyOf, stopStream, usePlayer, usePlayerHost } from './sharedPlayer';
 import type { StreamSource } from './stats';
+import { useStreamStill } from './peek';
 
 // The picture: the shared <video> when something is playing, a play triangle when not.
 // Used by the dock and by theater mode; only one is on screen at a time.
@@ -18,12 +19,15 @@ export function StreamPicture({ source, live, className }: StreamPictureProps) {
 
   const ours = source !== undefined && player.sourceKey === sourceKeyOf(source);
   const showing = ours && player.status !== 'idle';
+  // Kolpak: a still of the live stream under the play button (peek.ts).
+  const still = useStreamStill(source, live && !showing);
 
   return (
     <div
       className={['kolpak-stream__picture', className].filter(Boolean).join(' ')}
       data-live={live ? 'true' : undefined}
       data-status={showing ? player.status : 'idle'}
+      style={still ? { backgroundImage: `url(${still})` } : undefined}
     >
       <div ref={host} className="kolpak-stream__host" />
       {!showing && (

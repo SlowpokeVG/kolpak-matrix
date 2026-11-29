@@ -28,6 +28,7 @@ import { UploadStatus, useBindUploadAtom } from '$state/upload';
 import { useMatrixClient } from '$hooks/useMatrixClient';
 import type { TUploadContent } from '$utils/matrix';
 import { isImageMimeType } from '$utils/mimeTypes';
+import { BLANK_POSTER, frameOfVideoFile } from '$utils/videoFrame';
 import { bytesToSize } from '$utils/common';
 import type { TUploadItem, TUploadMetadata } from '$state/room/roomInputDrafts';
 import { roomUploadAtomFamily } from '$state/room/roomInputDrafts';
@@ -72,9 +73,25 @@ function PreviewImage({ fileItem }: Readonly<PreviewImageProps>) {
 type PreviewVideoProps = {
   fileItem: TUploadItem;
 };
+/** Kolpak: a frame of the file as the preview's poster, instead of the webview's placeholder. */
+function useVideoFilePoster(file: Blob): string | undefined {
+  const [frame, setFrame] = useState<Blob>();
+  useEffect(() => {
+    let alive = true;
+    void frameOfVideoFile(file, 480).then((blob) => {
+      if (alive) setFrame(blob);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [file]);
+  return useObjectURL(frame);
+}
+
 function PreviewVideo({ fileItem }: Readonly<PreviewVideoProps>) {
   const { originalFile, metadata } = fileItem;
   const fileUrl = useObjectURL(originalFile);
+  const poster = useVideoFilePoster(originalFile);
 
   return (
     // oxlint-disable-next-line jsx-a11y/media-has-caption
@@ -83,8 +100,11 @@ function PreviewVideo({ fileItem }: Readonly<PreviewVideoProps>) {
         objectFit: 'contain',
         width: '100%',
         height: toRem(128),
+        background: '#000',
         filter: metadata.markedAsSpoiler ? 'blur(44px)' : undefined,
       }}
+      preload="metadata"
+      poster={poster ?? BLANK_POSTER}
       src={fileUrl}
     />
   );

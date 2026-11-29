@@ -34,7 +34,11 @@ import {
   addTauriMediaRetryRevision,
   getTauriMediaRetryTarget,
   prepareLoopbackMedia,
+  prepareLoopbackStream,
 } from '$utils/mediaUrl';
+import { isGifLike, probeMp4, urlRangeReader } from '$utils/mp4Probe';
+import { flaggedAsGif, mightBeGif } from '../../../../kolpak/media/gifVideo';
+import { useVideoSettings } from '../../../../kolpak/media/videoSettings';
 import { setMediaEncryption } from '$utils/tauriMediaEncryption';
 import { useMediaAuthentication } from '$hooks/useMediaAuthentication';
 import { useCreateObjectURL } from '$hooks/useObjectURL';
@@ -66,7 +70,33 @@ type RenderVideoProps = {
   autoPlay: boolean;
   controls: boolean;
   crossOrigin?: 'anonymous';
+  // Kolpak: a GIF-like video plays muted in a loop (gifVideo.ts).
+  loop?: boolean;
+  muted?: boolean;
+  playsInline?: boolean;
 };
+
+/**
+ * Kolpak: whether the element is on screen or near it. Without IntersectionObserver
+ * (tests), always.
+ */
+function useNearViewport(element: HTMLElement | null, enabled: boolean): boolean {
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    if (!enabled || !element) return undefined;
+    if (typeof IntersectionObserver === 'undefined') {
+      setNear(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => setNear(entries.some((entry) => entry.isIntersecting)),
+      { rootMargin: '200px 0px' }
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element, enabled]);
+  return near;
+}
 type VideoContentProps = {
   body: string;
   mimeType: string;
@@ -100,6 +130,25 @@ export const VideoContent = as<'div', VideoContentProps>(
     const mx = useMatrixClient();
     const useAuthentication = useMediaAuthentication();
     const blurHash = validBlurHash(info.thumbnail_info?.[MATRIX_UNSTABLE_BLUR_HASH_PROPERTY_NAME]);
+    // Kolpak: streaming while downloading, and GIF-like videos (gifVideo.ts).
+    const videoSettings = useVideoSettings();
+    const extraInfo = info as unknown as Record<string, unknown>;
+    const flaggedGif = videoSettings.gifs && flaggedAsGif(extraInfo);
+    const gifCandidate = videoSettings.gifs && !flaggedGif && mightBeGif(mimeType, extraInfo);
+    // undefined until a candidate has been looked into.
+    const [probedGif, setProbedGif] = useState<boolean | undefined>(undefined);
+    const gif = flaggedGif || probedGif === true;
+    // Pressed Watch: play as soon as it is there.
+    const [userStarted, setUserStarted] = useState(false);
+    const [root, setRoot] = useState<HTMLDivElement | null>(null);
+    const setRootRef = useCallback(
+      (element: HTMLDivElement | null) => {
+        setRoot(element);
+        if (typeof ref === 'function') ref(element);
+        else if (ref) ref.current = element;
+      },
+      [ref]
+    );
 
     const [load, setLoad] = useState(false);
     const [error, setError] = useState(false);
@@ -123,10 +172,11 @@ export const VideoContent = as<'div', VideoContentProps>(
 
         const mediaUrl = mxcUrlToHttp(mx, url, useAuthentication);
         if (!mediaUrl) throw new Error('Invalid media URL');
+        const prepareLoopback = videoSettings.stream ? prepareLoopbackStream : prepareLoopbackMedia;
         if (!encInfo) {
           if (isTauri()) {
             const attemptedTarget = addTauriMediaRetryRevision(mediaUrl, retryRevisionRef.current);
-            return prepareLoopbackMedia(attemptedTarget);
+            return prepareLoopback(attemptedTarget);
           }
           // Stream through the service worker only after it proved media-auth
           // support; a stale SW build would otherwise serve the bare URL to
@@ -139,13 +189,35 @@ export const VideoContent = as<'div', VideoContentProps>(
             getTauriMediaRetryTarget(mediaUrl, retryRevisionRef.current) ?? mediaUrl;
           await setMediaEncryption(attemptedTarget, encInfo, mimeType);
           const source = rewriteAuthenticatedMediaUrl(attemptedTarget)!;
-          return prepareLoopbackMedia(source);
+          return prepareLoopback(source);
         }
         return createObjectURL(
           downloadEncryptedMedia(mediaUrl, (encBuf) => decryptFile(encBuf, mimeType, encInfo))
         );
-      }, [mx, url, useAuthentication, mimeType, encInfo, createObjectURL])
+      }, [mx, url, useAuthentication, mimeType, encInfo, createObjectURL, videoSettings.stream])
     );
+
+    // Kolpak: a GIF, or what may be one, loads by itself once it is near the screen, and a
+    // GIF only plays while it is.
+    const near = useNearViewport(root, flaggedGif || gifCandidate);
+    useEffect(() => {
+      if (!near || blurred || srcState.status !== AsyncStatus.Idle) return;
+      if (flaggedGif || gifCandidate) loadSrc().catch(() => undefined);
+    }, [near, blurred, srcState.status, flaggedGif, gifCandidate, loadSrc]);
+
+    // Kolpak: look inside a candidate once its source is there.
+    const probeSource = srcState.status === AsyncStatus.Success ? srcState.data : undefined;
+    useEffect(() => {
+      if (!gifCandidate || !probeSource || probedGif !== undefined) return undefined;
+      let alive = true;
+      void probeMp4(urlRangeReader(probeSource)).then((probed) => {
+        if (alive) setProbedGif(isGifLike(probed));
+      });
+      return () => {
+        alive = false;
+      };
+    }, [gifCandidate, probeSource, probedGif]);
+    const waitingForProbe = gifCandidate && probedGif === undefined;
 
     // When the source download succeeds, reset video-element error state so the
     // Retry button doesn't flash before the <video> has had a chance to load.
@@ -183,6 +255,12 @@ export const VideoContent = as<'div', VideoContentProps>(
           `Video metadata loaded: mime=${mimeType || 'unset'} ` +
             `dimensions=${video.videoWidth}x${video.videoHeight} duration=${video.duration}`
         );
+        // Kolpak: a video waiting to be played shows a frame of itself, not the poster: a
+        // seek clears the element's "show poster" state.
+        if (!gif && !userStarted && video.paused && video.currentTime === 0) {
+          const duration = Number.isFinite(video.duration) ? video.duration : 0;
+          video.currentTime = Math.min(0.1, duration / 2);
+        }
       }
       setLoad(true);
       setError(false);
@@ -236,7 +314,7 @@ export const VideoContent = as<'div', VideoContentProps>(
       <Box
         className={classNames(css.RelativeBase, className)}
         {...props}
-        ref={ref}
+        ref={setRootRef}
         onPointerEnter={() => setIsHovered(true)}
         onPointerLeave={() => setIsHovered(false)}
       >
@@ -258,34 +336,45 @@ export const VideoContent = as<'div', VideoContentProps>(
             {renderThumbnail()}
           </Box>
         )}
-        {!autoPlay && !blurred && srcState.status === AsyncStatus.Idle && (
+        {!autoPlay && !blurred && srcState.status === AsyncStatus.Idle && !flaggedGif && (
           <Box
             className={css.AbsoluteContainer}
             alignItems="Center"
             justifyContent="Center"
-            onClick={loadSrc}
+            onClick={() => {
+              setUserStarted(true);
+              loadSrc().catch(() => undefined);
+            }}
           >
             <Button
               variant="Secondary"
               fill="Solid"
               radii="300"
               size="300"
-              onClick={loadSrc}
+              onClick={(event) => {
+                event.stopPropagation();
+                setUserStarted(true);
+                loadSrc().catch(() => undefined);
+              }}
               before={sizedIcon(Play, 'Inherit', { filled: true })}
             >
               <Text size="B300">Watch</Text>
             </Button>
           </Box>
         )}
-        {srcState.status === AsyncStatus.Success && (
+        {srcState.status === AsyncStatus.Success && !waitingForProbe && (!gif || near) && (
           <Box className={classNames(css.AbsoluteContainer, blurred && css.Blur)}>
             {renderVideo({
               title: body,
               src: srcState.data,
               onLoadedMetadata: handleLoad,
               onError: handleError,
-              autoPlay: false,
-              controls: true,
+              // Kolpak: a GIF plays by itself in a loop; a video started with Watch plays.
+              autoPlay: gif || userStarted,
+              controls: !gif,
+              loop: gif || undefined,
+              muted: gif || undefined,
+              playsInline: true,
               // Firefox blocks media Range responses it cannot sniff as audio/video (mozilla bug
               // 1880289); requesting with CORS opts out. External URLs are left alone since we
               // cannot assume they send Access-Control-Allow-Origin.
@@ -386,6 +475,13 @@ export const VideoContent = as<'div', VideoContentProps>(
                 {menuIcon(blurred ? Eye : EyeSlash)}
               </MenuItem>
             </Menu>
+          </Box>
+        )}
+        {gif && (
+          <Box style={{ position: 'absolute', left: 0, top: 0, padding: config.space.S200 }}>
+            <Badge variant="Secondary" fill="Soft">
+              <Text size="L400">GIF</Text>
+            </Badge>
           </Box>
         )}
         {!load && typeof info.size === 'number' && (

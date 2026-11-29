@@ -29,6 +29,8 @@ import {
   MATRIX_UNSTABLE_BLUR_HASH_PROPERTY_NAME,
   MATRIX_UNSTABLE_SPOILER_PROPERTY_NAME,
 } from '../../../unstable/prefixes';
+import { settleOnVideoFrame } from '$utils/videoFrame';
+import { gifFlagsForFile } from '../../../kolpak/media/gifVideo';
 
 const log = createLogger('msgContent');
 
@@ -130,6 +132,8 @@ export const getVideoMsgContent = async (
     if (videoError) log.warn('Failed to load video element:', videoError);
 
     if (videoEl) {
+      // Kolpak: a real frame, not whatever was on screen at `loadeddata` (black on Android).
+      await settleOnVideoFrame(videoEl);
       const [thumbError, thumbContent] = await to(
         generateThumbnailContent(
           mx,
@@ -147,9 +151,12 @@ export const getVideoMsgContent = async (
           );
       }
       if (thumbError) log.warn('Failed to generate video thumbnail:', thumbError);
+      // Kolpak: a short video without sound is a GIF; say so (gifVideo.ts).
+      const gifFlags = await gifFlagsForFile(originalFile).catch(() => undefined);
       content.info = {
         ...getVideoInfo(videoEl, file),
         ...thumbContent,
+        ...gifFlags,
       };
     }
   } finally {

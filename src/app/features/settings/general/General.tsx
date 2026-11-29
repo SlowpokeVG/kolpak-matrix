@@ -70,6 +70,7 @@ import { useClientConfig } from '$hooks/useClientConfig';
 import { getGifProvider, getGifProviderOptions } from '$utils/gifProviders';
 import { CallSoundSettings } from './CallSoundSettings';
 import { SimpleModeSettings } from '../../../../kolpak/simple/SimpleModeSettings';
+import { VideoSettingsCard } from '../../../../kolpak/media/VideoSettingsCard';
 import { useShlomo } from '../../../../kolpak/simple/simpleMode';
 
 type DateHintProps = {
@@ -1588,6 +1589,7 @@ export function General({ requestBack, requestClose }: Readonly<GeneralProps>) {
           <PageContent>
             <Box direction="Column" gap="700">
               <SimpleModeSettings />
+              <VideoSettingsCard />
               <DateAndTime />
               <Gestures isMobile={isMobileOrTablet()} />
               <Editor />
