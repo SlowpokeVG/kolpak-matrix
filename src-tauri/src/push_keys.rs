@@ -39,7 +39,11 @@ use serde::{Deserialize, Serialize};
 use tauri::Manager as _;
 
 use crate::notify_device::{self, Budget, DeviceReport};
-use crate::push_journal::{self, AttemptLog, Failure, FailureKind, STEP_COPY, STEP_DEVICE};
+use crate::push_backup;
+use crate::push_fetch::PUSH_DEADLINE;
+use crate::push_journal::{
+    self, AttemptLog, Failure, FailureKind, STEP_BACKUP, STEP_COPY, STEP_DEVICE,
+};
 
 /// Under the app's data directory, which is what the plugin passes as `storeDir` (on Android
 /// Tauri's app local data dir and the plugin's `context.dataDir` are the same place).
@@ -536,14 +540,38 @@ pub(crate) async fn decrypt_steps(
     let device =
         notify_device::decrypt_event(base, user_id, room_id, event_json, budget, &mut report).await;
     steps.record(STEP_DEVICE, started, &device, report.detail());
-    match device {
-        Ok(clear) => Ok((clear, STEP_DEVICE)),
-        Err(device_failure) => Err(Failure::new(
-            FailureKind::of_all([copy_failure.kind, device_failure.kind]),
-            format!("{copy_failure} (notification device: {device_failure})"),
+    let device_failure = match device {
+        Ok(clear) => return Ok((clear, STEP_DEVICE)),
+        Err(failure) => failure,
+    };
+    // Kolpak: last, the server-side key backup, which the account's other sessions (Kolpak on
+    // a computer, Element) fill with every key they get: it has the key when the notification
+    // device was never sent it. One request; it gets what is left of the budget, but at
+    // least a few seconds.
+    let deadline = Instant::now() + budget.remaining().max(BACKUP_MIN_TIME).min(PUSH_DEADLINE);
+    let backup = steps
+        .run(STEP_BACKUP, async {
+            push_backup::fetch_key_from_backup(
+                base, user_id, device_id, room_id, event_json, deadline,
+            )
+            .await?;
+            decrypt(base, user_id, device_id, room_id, event_json).await
+        })
+        .await;
+    match backup {
+        Ok(clear) => Ok((clear, STEP_BACKUP)),
+        Err(backup_failure) => Err(Failure::new(
+            FailureKind::of_all([copy_failure.kind, device_failure.kind, backup_failure.kind]),
+            format!(
+                "{copy_failure} (notification device: {device_failure}) (key backup: {backup_failure})"
+            ),
         )),
     }
 }
+
+/// The key backup's step always gets at least this long, even when the device used up the
+/// push's budget.
+const BACKUP_MIN_TIME: Duration = Duration::from_secs(3);
 
 /// What the plugin gets back for a push (`PushPayloadDecryptor.parseReply`): the clear event
 /// and the step that decrypted it, or why not and what kind of failure it was ("network"
@@ -777,10 +805,14 @@ mod tests {
         let first = &entry.attempts[0];
         assert_eq!(first.kind.as_deref(), Some("missing_key"));
         let steps: Vec<_> = first.steps.iter().map(|step| step.name.as_str()).collect();
-        assert_eq!(steps, [STEP_COPY, STEP_DEVICE]);
+        assert_eq!(steps, [STEP_COPY, STEP_DEVICE, STEP_BACKUP]);
         assert_eq!(
             first.steps[1].error.as_deref(),
             Some("no notification device")
+        );
+        assert_eq!(
+            first.steps[2].error.as_deref(),
+            Some("the app has not handed over its key backup key")
         );
         assert_eq!(entry.attempts[1].steps.len(), 1);
         let raw =

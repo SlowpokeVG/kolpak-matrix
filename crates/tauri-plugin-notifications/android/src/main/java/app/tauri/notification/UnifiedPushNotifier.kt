@@ -93,6 +93,24 @@ object UnifiedPushNotifier {
             manager.cancel(id)
             return Shown.NONE
         }
+        // Kolpak: a push through Firebase and Sygnal (pusher format "event_id_only") carries
+        // only the event's id. The event is fetched natively (PushEventFetcher,
+        // src-tauri/src/push_fetch.rs, with the notification device's token) and the push goes
+        // on as a full one; retries work on the filled-in push. If the fetch fails, the
+        // notification says "New message" and the retries fetch again.
+        var retryPayload = rawMessage
+        var fetchFailed = false
+        if (PushEventFetcher.isIdOnly(notification) && userId.isNotEmpty() &&
+            userId == UnifiedPushStateStore(context).pushUserId
+        ) {
+            val fields = PushEventFetcher.fetch(context, userId, roomId, notification.optString("event_id"))
+            if (fields != null) {
+                PushEventFetcher.fillIn(notification, fields)
+                retryPayload = notification.toString()
+            } else {
+                fetchFailed = true
+            }
+        }
         val encrypted = notification.optString("type") == "m.room.encrypted"
         if (!encrypted) {
             if (isRing(notification)) {
@@ -100,6 +118,10 @@ object UnifiedPushNotifier {
                 return Shown.FINAL
             }
             post(context, notification, null)
+            if (fetchFailed) {
+                scheduleDecryptRetry(context, rawMessage, network = true)
+                return Shown.PLACEHOLDER
+            }
             return Shown.FINAL
         }
 
@@ -120,7 +142,7 @@ object UnifiedPushNotifier {
         if (clear == null || !state.showEncryptedContent) {
             post(context, notification, ENCRYPTED_PLACEHOLDER)
             if (!state.showEncryptedContent) return Shown.FINAL
-            if (decryption != null) scheduleDecryptRetry(context, rawMessage, decryption.network)
+            if (decryption != null) scheduleDecryptRetry(context, retryPayload, decryption.network)
             return Shown.PLACEHOLDER
         }
         if (isRing(clear)) {
@@ -386,14 +408,26 @@ object UnifiedPushNotifier {
         val index = style.messages.indexOfFirst { it.extras.getString(EVENT_ID_EXTRA) == eventId }
         if (index < 0) return stopped(context, "the message is no longer in the notification")
 
-        val decryption = decryptedEvent(context, notification, attempt)
-        val clear = decryption.event
-        if (clear == null) {
-            PushDiagnostics.record(
-                context,
-                if (decryption.network) PushOutcome.RETRY_FAILED_NETWORK else PushOutcome.RETRY_FAILED,
-            )
-            return RetryResult.Failed(decryption.network)
+        // Kolpak: a push that came with only the event's id and whose fetch failed: fetch again.
+        if (PushEventFetcher.isIdOnly(notification)) {
+            val fields = PushEventFetcher.fetch(context, userId, roomId, eventId)
+            if (fields == null) {
+                PushDiagnostics.record(context, PushOutcome.RETRY_FAILED_NETWORK)
+                return RetryResult.Failed(network = true)
+            }
+            PushEventFetcher.fillIn(notification, fields)
+        }
+        val clear = if (notification.optString("type") == "m.room.encrypted") {
+            val decryption = decryptedEvent(context, notification, attempt)
+            decryption.event ?: run {
+                PushDiagnostics.record(
+                    context,
+                    if (decryption.network) PushOutcome.RETRY_FAILED_NETWORK else PushOutcome.RETRY_FAILED,
+                )
+                return RetryResult.Failed(decryption.network)
+            }
+        } else {
+            notification
         }
         PushDiagnostics.record(context, PushOutcome.RETRY_DECRYPTED)
         if (isRing(clear)) return RetryResult.Decrypted

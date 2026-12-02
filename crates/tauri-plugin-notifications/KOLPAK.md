@@ -30,6 +30,17 @@ Kolpak's changes, all in `android/`:
 
 - **Room names** for pushes without `room_name`: `KolpakRoomNames` reads the app's
   `kolpak-push-keys/room-names.json`.
+- **Retries and the journal** (2026-12-02). `nativeDecryptPush(storeDir, userId, deviceId,
+  roomId, eventJson, attempt)` returns a JSON reply (`{clear, via}` or `{error, kind}`;
+  `PushPayloadDecryptor.parseReply`), and `nativePushNote(storeDir, userId, deviceId, eventId,
+  text, closing)` adds a note to the app's push journal (`src-tauri/src/push_journal.rs`).
+  `UnifiedPushNotifier` retries a placeholder 15 s, 1, 3, 8 and 18 min after the push, and as
+  soon as the network is back when a try failed offline (`kind: "network"`); every try and
+  why the tries stopped go into the journal, shown in Settings → Notifications.
+- **Pushes with only an event id** (Firebase through Sygnal, pusher format
+  `event_id_only`): `PushEventFetcher` (JNI `nativeFetchPushEvent`,
+  `src-tauri/src/push_fetch.rs`) fetches the event with the notification device's token and
+  `showFromPush` fills the push in before decrypting; retries fetch again if that failed.
 
 Search for `Kolpak` in `android/` for the exact places. The unit tests in `android/src/test`
 were updated to match and pass (`./gradlew :tauri-plugin-notifications:testFossDebugUnitTest`

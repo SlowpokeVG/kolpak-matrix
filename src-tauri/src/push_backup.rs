@@ -33,7 +33,8 @@ use serde_json::Value;
 use tauri::Manager as _;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::push_fetch::{segment, until, Homeserver, PUSH_DEADLINE, REQUEST_TIMEOUT};
+use crate::push_fetch::{segment, ApiError, Homeserver, REQUEST_TIMEOUT};
+use crate::push_journal::Failure;
 
 /// The push key copy's folder (push_keys.rs), where the backup key goes too.
 const MIRROR_DIR: &str = "kolpak-push-keys";
@@ -190,16 +191,17 @@ fn exported_key_json(
 /// key copy (push_keys.rs), so decrypting from the copy works afterwards. Ok means the copy
 /// now holds the backup's copy of the key; try decrypting again. Needs the backup key from
 /// the app (`kolpak_push_backup_key_set`) and a notification device signed in (its session
-/// reaches the backup). `device_id` is the webview's device, as for the copy.
-// Kolpak: until push_keys::decrypt_any calls it, nothing outside the tests does.
-#[cfg_attr(not(test), allow(dead_code))]
+/// reaches the backup). `device_id` is the webview's device, as for the copy. Gives up at
+/// `deadline`. Failures say whether the server did not answer (worth retrying once online) or
+/// answered that it has no such key.
 pub(crate) async fn fetch_key_from_backup(
     base: &Path,
     user_id: &str,
     device_id: &str,
     room_id: &str,
     event_json: &str,
-) -> Result<(), String> {
+    deadline: std::time::Instant,
+) -> Result<(), Failure> {
     let session_id = session_id_of(event_json)?;
     let stored = read_backup_key(&mirror_dir(base, user_id, device_id))
         .ok_or_else(|| "the app has not handed over its key backup key".to_owned())?;
@@ -207,12 +209,16 @@ pub(crate) async fn fetch_key_from_backup(
         .map_err(|_| "the backup key kept here is damaged".to_owned())?;
     let (homeserver, token) = crate::notify_device::credentials(base, user_id)
         .ok_or_else(|| "no notification device is signed in to reach the key backup".to_owned())?;
-    let backup_data = until(
-        std::time::Instant::now() + PUSH_DEADLINE,
-        "asking the key backup",
+    let backup_data = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
         fetch_backed_up_session(&homeserver, &token, &stored.version, room_id, &session_id),
     )
-    .await?;
+    .await
+    .unwrap_or_else(|_| {
+        Err(Failure::network(
+            "asking the key backup: no answer in time, given up",
+        ))
+    })?;
     let keys_json = exported_key_json(&key, room_id, &session_id, backup_data)?;
     crate::push_keys::import_exported_keys(base, user_id, device_id, &keys_json).await?;
     Ok(())
@@ -224,8 +230,8 @@ async fn fetch_backed_up_session(
     version: &str,
     room_id: &str,
     session_id: &str,
-) -> Result<Value, String> {
-    let server = Homeserver::new(homeserver, token).map_err(|e| e.to_string())?;
+) -> Result<Value, Failure> {
+    let server = Homeserver::new(homeserver, token).map_err(|e| Failure::other(e.to_string()))?;
     let path = format!(
         "/v3/room_keys/keys/{}/{}",
         segment(room_id),
@@ -234,11 +240,18 @@ async fn fetch_backed_up_session(
     server
         .get(&path, &[("version", version)], 2, REQUEST_TIMEOUT)
         .await
-        .map_err(|error| {
-            if error.is_not_found() {
-                format!("the key backup (version {version}) does not have this session: {error}")
-            } else {
-                format!("asking the key backup failed: {error}")
+        .map_err(|error| match &error {
+            ApiError::Status { status: 404, .. } => Failure::missing_key(format!(
+                "the key backup (version {version}) does not have this session: {error}"
+            )),
+            ApiError::Status { status, .. } if *status == 429 || *status >= 500 => {
+                Failure::network(format!("asking the key backup failed: {error}"))
+            }
+            ApiError::Status { .. } => {
+                Failure::other(format!("asking the key backup failed: {error}"))
+            }
+            ApiError::Transport(_) => {
+                Failure::network(format!("asking the key backup failed: {error}"))
             }
         })
 }
@@ -283,6 +296,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn soon() -> std::time::Instant {
+        std::time::Instant::now() + crate::push_fetch::PUSH_DEADLINE
+    }
 
     fn temp_base(name: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!("kolpak-{name}-{}", std::process::id()));
@@ -510,16 +527,16 @@ mod tests {
         let (room, _, event, _) = backed_up_session(&backup, "x").await;
         let (bob, dev) = ("@bob:example.org", "BOBPHONE");
 
-        let error = fetch_key_from_backup(&base, bob, dev, &room, &event)
+        let error = fetch_key_from_backup(&base, bob, dev, &room, &event, soon())
             .await
             .unwrap_err();
-        assert!(error.contains("backup key"), "{error}");
+        assert!(error.to_string().contains("backup key"), "{error}");
 
         store_backup_key(&base, bob, dev, Some("1"), Some(&backup.to_base64()), None).unwrap();
-        let error = fetch_key_from_backup(&base, bob, dev, &room, &event)
+        let error = fetch_key_from_backup(&base, bob, dev, &room, &event, soon())
             .await
             .unwrap_err();
-        assert!(error.contains("notification device"), "{error}");
+        assert!(error.to_string().contains("notification device"), "{error}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -634,7 +651,7 @@ mod tests {
             .await
             .unwrap();
 
-        fetch_key_from_backup(&base, &bob_id, dev, &room, &event)
+        fetch_key_from_backup(&base, &bob_id, dev, &room, &event, soon())
             .await
             .unwrap();
         let (clear, via) = crate::push_keys::decrypt_any(&base, &bob_id, dev, &room, &event)
@@ -646,11 +663,16 @@ mod tests {
 
         // A session nobody backed up.
         let (_, _, other_event, _) = backed_up_session(&backup, "never backed up").await;
-        let error = fetch_key_from_backup(&base, &bob_id, dev, &room, &other_event)
+        let error = fetch_key_from_backup(&base, &bob_id, dev, &room, &other_event, soon())
             .await
             .unwrap_err();
-        assert!(error.contains("does not have this session"), "{error}");
-        assert!(error.contains("M_NOT_FOUND"), "{error}");
+        assert!(
+            error.to_string().contains("does not have this session"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("M_NOT_FOUND"), "{error}");
+        // "No such key" is not worth waiting for the network over.
+        assert_eq!(error.kind, crate::push_journal::FailureKind::MissingKey);
 
         crate::notify_device::logout(&base, &bob_id).await.unwrap();
         let _ = std::fs::remove_dir_all(&base);

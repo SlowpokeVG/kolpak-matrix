@@ -33,6 +33,7 @@ const EVENT_SUFFIX_CHARS: usize = 8;
 /// Steps of an attempt. Another step is another name: `log.run("backup", step).await`.
 pub(crate) const STEP_COPY: &str = "copy";
 pub(crate) const STEP_DEVICE: &str = "device";
+pub(crate) const STEP_BACKUP: &str = "backup";
 
 /// Some step decrypted the event.
 pub(crate) const OUTCOME_DECRYPTED: &str = "decrypted";

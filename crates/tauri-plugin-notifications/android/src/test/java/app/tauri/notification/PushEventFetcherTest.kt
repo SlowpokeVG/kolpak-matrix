@@ -172,4 +172,47 @@ class PushEventFetcherTest {
         assertTrue(title, title.contains("Tea party"))
         assertTrue(text, text.contains("fetched by id"))
     }
+
+    /** The notifier fetches an id-only push itself before showing it. */
+    @Test
+    fun showFromPushFetchesAnIdOnlyPush() {
+        UnifiedPushStateStore(context).pushUserId = "@bob:example.org"
+        mockkObject(PushEventFetcher)
+        try {
+            every { PushEventFetcher.nativeAnswer(any(), any(), any(), any()) } returns
+                JSONObject().put("event", fetchedFields()).toString()
+            val shown = UnifiedPushNotifier.showFromPush(context, idOnlyPush().toString())
+            assertEquals(UnifiedPushNotifier.Shown.FINAL, shown)
+            val id = UnifiedPushNotifier.roomNotificationId("@bob:example.org", "!room:example.org")
+            val posted = shadowOf(notificationManager).getNotification(null, id)
+            assertNotNull(posted)
+            val text = posted!!.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+            assertTrue(text, text.contains("fetched by id"))
+        } finally {
+            unmockkObject(PushEventFetcher)
+            UnifiedPushNotifier.clearRetries()
+        }
+    }
+
+    /** When the fetch fails the push still shows, as "New message", and is retried. */
+    @Test
+    fun anIdOnlyPushWhoseFetchFailsStillShows() {
+        UnifiedPushStateStore(context).pushUserId = "@bob:example.org"
+        mockkObject(PushEventFetcher)
+        try {
+            every { PushEventFetcher.nativeAnswer(any(), any(), any(), any()) } returns
+                JSONObject().put("error", "no answer from matrix.example.org").toString()
+            val shown = UnifiedPushNotifier.showFromPush(context, idOnlyPush().toString())
+            // The webview gets a go, and the retries fetch again.
+            assertEquals(UnifiedPushNotifier.Shown.PLACEHOLDER, shown)
+            val id = UnifiedPushNotifier.roomNotificationId("@bob:example.org", "!room:example.org")
+            val posted = shadowOf(notificationManager).getNotification(null, id)
+            assertNotNull(posted)
+            val text = posted!!.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+            assertTrue(text, text.contains("New message"))
+        } finally {
+            unmockkObject(PushEventFetcher)
+            UnifiedPushNotifier.clearRetries()
+        }
+    }
 }
