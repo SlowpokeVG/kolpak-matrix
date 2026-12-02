@@ -1,5 +1,13 @@
-import type { MatrixClient } from '$types/matrix-sdk';
-import { ClientEvent, EventType, Filter, Method, SetPresence, User } from '$types/matrix-sdk';
+import type { CryptoBackend, IDeviceLists, IToDeviceEvent, MatrixClient } from '$types/matrix-sdk';
+import {
+  ClientEvent,
+  EventType,
+  Filter,
+  Method,
+  processToDeviceMessages,
+  SetPresence,
+  User,
+} from '$types/matrix-sdk';
 import { createDebugLogger } from '$utils/debugLogger';
 
 const debugLog = createDebugLogger('presenceSync');
@@ -7,6 +15,11 @@ const debugLog = createDebugLogger('presenceSync');
 type PresenceSyncResponse = {
   next_batch?: string;
   presence?: { events?: unknown[] };
+  to_device?: { events?: IToDeviceEvent[] };
+  device_lists?: IDeviceLists;
+  device_one_time_keys_count?: Record<string, number>;
+  device_unused_fallback_key_types?: string[];
+  'org.matrix.msc2732.device_unused_fallback_key_types'?: string[];
 };
 
 export class PresenceSyncManager {
@@ -61,6 +74,22 @@ export class PresenceSyncManager {
     if (this.nextPollTimer !== undefined) clearTimeout(this.nextPollTimer);
     this.nextPollTimer = undefined;
     this.abortController?.abort();
+  }
+
+  private async processCrypto(response: PresenceSyncResponse): Promise<void> {
+    const crypto = this.mx.getCrypto() as CryptoBackend | undefined;
+    if (!crypto) return;
+    const toDeviceEvents = response.to_device?.events ?? [];
+    if (toDeviceEvents.length > 0) {
+      const processed = await crypto.preprocessToDeviceMessages(toDeviceEvents);
+      processToDeviceMessages(processed, this.mx);
+    }
+    if (response.device_lists) await crypto.processDeviceLists(response.device_lists);
+    await crypto.processKeyCounts(
+      response.device_one_time_keys_count,
+      response.device_unused_fallback_key_types ??
+        response['org.matrix.msc2732.device_unused_fallback_key_types']
+    );
   }
 
   private processPresence(response: PresenceSyncResponse): void {
@@ -123,6 +152,15 @@ export class PresenceSyncManager {
         // Emitting after teardown drives SDK listeners into a crypto store that is closing.
         if (signal.aborted || this.disposed || !this.mx.clientRunning) return;
 
+        // Kolpak: this classic /sync acknowledges the device's to-device messages (the server
+        // deletes everything before `since`, and no filter can leave them out), so sliding
+        // sync only gets the ones it happened to fetch first. Upstream dropped them here,
+        // which lost room keys whenever this poll won, above all in the background, where
+        // sliding sync pauses and this keeps going. They go to the same crypto machine as
+        // sliding sync's; one it has already seen is recognised as a replay. The token moves
+        // on only once they are processed, so a failure gets them sent again.
+        await this.processCrypto(response);
+        if (signal.aborted || this.disposed) return;
         this.processPresence(response);
         this.syncToken = response.next_batch;
 

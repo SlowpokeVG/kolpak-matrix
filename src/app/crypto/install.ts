@@ -20,13 +20,14 @@ export class NativeCryptoStoreError extends Error {
       }
       await engineOpen({ dir: null, passphrase: null, userId, deviceId });
       try {
-        const raw = await engineInvoke({
+        // The engine returns the export itself (a JSON string), no longer encoded once more.
+        const exported = await engineInvoke({
           userId,
           deviceId,
           method: 'exportRoomKeys',
           argsJson: '{}',
         });
-        return JSON.parse(raw) as string;
+        return typeof exported === 'string' ? exported : JSON.stringify(exported);
       } finally {
         await engineClose({ userId, deviceId });
       }

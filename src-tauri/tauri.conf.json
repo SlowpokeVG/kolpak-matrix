@@ -74,7 +74,8 @@
       "verbose": false,
       "typeMappings": {
         "Response": "unknown",
-        "MumbleSnapshot": "unknown"
+        "MumbleSnapshot": "unknown",
+        "Value": "unknown"
       }
     },
     "deep-link": {

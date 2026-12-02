@@ -249,6 +249,19 @@ async fn write_room_names(base: &Path, names_json: &str) -> Result<(), String> {
         .map_err(|e| format!("writing room names failed: {e}"))
 }
 
+/// Room keys (in the export format) into the copy, from native code: a key fetched from the
+/// server-side key backup at push time (push_backup.rs).
+pub(crate) async fn import_exported_keys(
+    base: &Path,
+    user_id: &str,
+    device_id: &str,
+    keys_json: &str,
+) -> Result<usize, String> {
+    import_keys(base, user_id, device_id, keys_json)
+        .await
+        .map(|import| import.added)
+}
+
 async fn import_keys(
     base: &Path,
     user_id: &str,

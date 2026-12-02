@@ -474,6 +474,13 @@ pub async fn logout(base: &Path, user_id: &str) -> Result<(), String> {
     }
 }
 
+/// The homeserver and access token of the account's notification device, for other native
+/// requests at push time (key backup, fetching an event a push named only by id).
+pub(crate) fn credentials(base: &Path, user_id: &str) -> Option<(String, String)> {
+    read_session(&device_dir(base, user_id))
+        .map(|session| (session.homeserver, session.access_token))
+}
+
 pub fn status(base: &Path, user_id: &str) -> Option<NotifyDeviceStatus> {
     read_session(&device_dir(base, user_id)).map(|session| NotifyDeviceStatus {
         device_id: session.device_id,

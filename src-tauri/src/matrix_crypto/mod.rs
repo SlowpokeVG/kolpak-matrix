@@ -22,6 +22,9 @@ use std::sync::OnceLock;
 use matrix_sdk_crypto::OlmMachine;
 use matrix_sdk_sqlite::SqliteCryptoStore;
 use serde::Serialize;
+// Named `Value` (not `serde_json::Value`) where it is a command's type: tauri-typegen maps it
+// to `unknown` by that name (tauri.conf.json, plugins.typegen.typeMappings).
+use serde_json::Value;
 use tauri::Manager as _;
 
 pub fn account_key(user_id: &str, device_id: &str) -> String {
@@ -40,6 +43,9 @@ pub fn engines() -> &'static CryptoEngineState {
 #[derive(Default)]
 pub struct CryptoEngineState {
     machines: StdMutex<HashMap<String, Arc<OlmMachine>>>,
+    /// Kolpak: the store directory each open machine runs on, so opening the same store again
+    /// returns the machine already open instead of a second one over the same files.
+    dirs: StdMutex<HashMap<String, PathBuf>>,
     /// Stream-forwarding tasks per account; the streams outlive the machine, so
     /// closing an account has to abort them explicitly.
     listeners: StdMutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
@@ -67,12 +73,32 @@ impl CryptoEngineState {
             }
         }
 
+        self.dirs.lock().map_err(|e| e.to_string())?.remove(account);
         Ok(self
             .machines
             .lock()
             .map_err(|e| e.to_string())?
             .remove(account)
             .is_some())
+    }
+
+    /// The machine already open for `account` on `dir`, if any.
+    fn open_on(&self, account: &str, dir: &Path) -> Result<Option<Arc<OlmMachine>>, String> {
+        let same_dir = self
+            .dirs
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get(account)
+            .is_some_and(|open| open == dir);
+        if !same_dir {
+            return Ok(None);
+        }
+        Ok(self
+            .machines
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get(account)
+            .cloned())
     }
 }
 
@@ -119,6 +145,10 @@ pub fn store_subpath(user_id: &str, device_id: &str) -> PathBuf {
     PathBuf::from("matrix-crypto").join(account)
 }
 
+/// The database file inside a store directory. Kolpak: `SqliteCryptoStore::open` takes the
+/// directory and names the file itself; Sable passed it this path, so the database ended up
+/// one level deeper, in a directory named like the file, and `store_exists_at` (checking for
+/// a file here) never saw it.
 fn store_db_path(dir: &Path) -> PathBuf {
     dir.join("matrix-sdk-crypto.sqlite3")
 }
@@ -160,8 +190,8 @@ pub async fn engine_store_exists(
 
 pub(super) static OPEN_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Opens a store and registers its machine, replacing any machine already open for the
-/// account. Callers holding `OPEN_GUARD` themselves use [`open_machine_locked`].
+/// Opens a store and registers its machine; the machine already open on that store is
+/// returned as it is. Callers holding `OPEN_GUARD` themselves use [`open_machine_locked`].
 #[cfg(test)]
 pub async fn open_machine(
     dir: &Path,
@@ -190,9 +220,23 @@ pub(super) async fn open_machine_locked(
     let db_path = store_db_path(dir);
 
     let account = account_key(user_id, device_id);
+    // Kolpak: one machine per store. A second instance over the same files would hold its own
+    // copy of the account and sessions (one-time key reuse, forked ratchets), and the push
+    // path holding the old one would keep writing next to the new one.
+    if let Some(machine) = engines().open_on(&account, dir)? {
+        let keys = machine.identity_keys();
+        let info = EngineInfo {
+            user_id: user_id.to_owned(),
+            device_id: device_id.to_owned(),
+            ed25519_key: keys.ed25519.to_base64(),
+            curve25519_key: keys.curve25519.to_base64(),
+            store_path: db_path.display().to_string(),
+        };
+        return Ok((machine, info));
+    }
     engines().close_account(&account)?;
 
-    let store = SqliteCryptoStore::open(&db_path, passphrase)
+    let store = SqliteCryptoStore::open(dir, passphrase)
         .await
         .map_err(|e| format!("opening crypto store failed: {e}"))?;
     let machine = Arc::new(
@@ -204,6 +248,11 @@ pub(super) async fn open_machine_locked(
 
     let keys = machine.identity_keys();
 
+    engines()
+        .dirs
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(account.clone(), dir.to_owned());
     engines()
         .machines
         .lock()
@@ -284,14 +333,14 @@ pub async fn engine_invoke(
     device_id: String,
     method: String,
     args_json: String,
-) -> Result<String, String> {
+) -> Result<Value, String> {
     let machine = engines().machine(&user_id, &device_id)?;
     let args: serde_json::Value = serde_json::from_str(&args_json)
         .map_err(|e| format!("engine_invoke({method}): bad args json: {e}"))?;
 
-    let result = dispatch::invoke(&machine, &method, args).await?;
-    serde_json::to_string(&result)
-        .map_err(|e| format!("engine_invoke({method}): serialising result failed: {e}"))
+    // Kolpak: the value itself, not a JSON string of it: a string result was encoded twice on
+    // its way to the webview, a big one (a room key export) at a real cost.
+    dispatch::invoke(&machine, &method, args).await
 }
 
 #[cfg(test)]
@@ -306,6 +355,36 @@ mod tests {
     use matrix_sdk_crypto::{DecryptionSettings, EncryptionSyncChanges, TrustRequirement};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_store_is_found_where_it_is_opened_and_opened_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "kolpak-engine-open-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!store_exists_at(&dir).await.unwrap());
+
+        let (first, info) = open_machine(&dir, None, "@open:example.org", "OPENDEV")
+            .await
+            .unwrap();
+        // The database is a file directly in the store directory, where the guard looks.
+        assert!(store_exists_at(&dir).await.unwrap());
+        assert!(std::path::Path::new(&info.store_path).is_file());
+
+        // Opening it again (the push path, a webview reload) gives the same machine.
+        let (second, _) = open_machine(&dir, None, "@open:example.org", "OPENDEV")
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        engines()
+            .close_account(&account_key("@open:example.org", "OPENDEV"))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_store_subpath_has_no_characters_windows_rejects() {

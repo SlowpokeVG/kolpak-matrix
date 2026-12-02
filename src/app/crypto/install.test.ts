@@ -64,7 +64,8 @@ describe('NativeCryptoStoreError', () => {
   it('exports the unwrapped room-key JSON and closes the native store', async () => {
     mockEngineStoreExists.mockResolvedValue(true);
     mockEngineOpen.mockResolvedValue({} as never);
-    mockEngineInvoke.mockResolvedValue(JSON.stringify('[{"session_id":"session"}]'));
+    // The engine returns the export string itself (no second JSON encoding).
+    mockEngineInvoke.mockResolvedValue('[{"session_id":"session"}]');
     mockEngineClose.mockResolvedValue(true);
     const error = new NativeCryptoStoreError('@alice:example.org', 'ALICE');
 
