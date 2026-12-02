@@ -7,7 +7,11 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -105,18 +109,18 @@ object UnifiedPushNotifier {
             post(context, notification, ENCRYPTED_PLACEHOLDER)
             return Shown.FINAL
         }
-        val clear = if (userId.isNotEmpty() && userId == state.pushUserId) {
-            val (event, outcome) = decryptedEvent(context, notification)
-            PushDiagnostics.record(context, outcome)
-            event
+        val decryption = if (userId.isNotEmpty() && userId == state.pushUserId) {
+            decryptedEvent(context, notification, attempt = 0)
+                .also { PushDiagnostics.record(context, it.outcome) }
         } else {
             null
         }
+        val clear = decryption?.event
         // The setting may have changed while decrypting.
         if (clear == null || !state.showEncryptedContent) {
             post(context, notification, ENCRYPTED_PLACEHOLDER)
             if (!state.showEncryptedContent) return Shown.FINAL
-            if (userId.isNotEmpty() && userId == state.pushUserId) scheduleDecryptRetry(context, rawMessage)
+            if (decryption != null) scheduleDecryptRetry(context, rawMessage, decryption.network)
             return Shown.PLACEHOLDER
         }
         if (isRing(clear)) {
@@ -132,10 +136,22 @@ object UnifiedPushNotifier {
     /**
      * Kolpak: when the key is missing, try again a few times as the app's copy of the keys
      * catches up (the app copies a room key the moment it gets one, see
-     * src/kolpak/notifications/pushKeyMirror.ts), and put the text in the notification
-     * quietly. Delays add up: 15 s, 1 min, 3 min, 8 min, 18 min after the push.
+     * src/kolpak/notifications/pushKeyMirror.ts) and the notification device fetches it, and
+     * put the text in the notification quietly. Delays add up: 15 s, 1 min, 3 min, 8 min,
+     * 18 min after the push. When a try failed because the homeserver did not answer and the
+     * phone is offline, the next one runs as soon as the network is back, the schedule
+     * staying the backstop; never more tries than the schedule has. Every try goes into the
+     * app's push journal (src-tauri/src/push_journal.rs), and so does why the tries stopped.
      */
     private val RETRY_DELAYS_MS = longArrayOf(15_000, 45_000, 120_000, 300_000, 600_000)
+
+    /** After the network is back, a moment for its routes and DNS to settle. */
+    internal const val NETWORK_SETTLE_MS = 2_000L
+
+    /** Runs a task after a delay; the function it returns cancels it. Tests replace it. */
+    internal fun interface RetryScheduler {
+        fun schedule(delayMs: Long, task: Runnable): () -> Unit
+    }
 
     private val retryExecutor by lazy {
         Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -143,37 +159,244 @@ object UnifiedPushNotifier {
         }
     }
 
-    private fun scheduleDecryptRetry(context: Context, rawMessage: String, attempt: Int = 0) {
-        if (attempt >= RETRY_DELAYS_MS.size) return
-        val app = context.applicationContext
-        retryExecutor.schedule({
-            val done = runCatching { retryDecrypt(app, rawMessage) }.getOrDefault(true)
-            if (!done) scheduleDecryptRetry(app, rawMessage, attempt + 1)
-        }, RETRY_DELAYS_MS[attempt], TimeUnit.MILLISECONDS)
+    @VisibleForTesting
+    internal var retryScheduler = RetryScheduler { delayMs, task ->
+        val future = retryExecutor.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+        val cancel: () -> Unit = { future.cancel(false) }
+        cancel
     }
 
-    /** True when there is nothing more to do: decrypted, or the message is no longer shown. */
-    internal fun retryDecrypt(context: Context, rawMessage: String): Boolean {
-        val notification = MatrixPushPayload.parse(rawMessage) ?: return true
+    /** A push that showed "Encrypted message", being retried. */
+    private class PendingRetry(val app: Context, val rawMessage: String, val eventId: String) {
+        /** Retries started so far; the next one is number [attempt] + 1. */
+        var attempt = 0
+        var cancelScheduled: (() -> Unit)? = null
+        /** The last try got no answer and the phone was offline: try when the network is back. */
+        var waitingForNetwork = false
+        var cancelEarly: (() -> Unit)? = null
+        var running = false
+        /** The journal was told it waits for the network (once until the network is back). */
+        var notedOffline = false
+    }
+
+    /** What a retry came to. */
+    internal sealed interface RetryResult {
+        /** The text is in the notification (or it was a call: nothing to put in). */
+        object Decrypted : RetryResult
+
+        /** Nothing more to do, and why, for the journal. */
+        data class Stopped(val reason: String) : RetryResult
+
+        /** Still no key: try again later. [network]: the homeserver did not answer. */
+        data class Failed(val network: Boolean) : RetryResult
+    }
+
+    private val retryLock = Any()
+    private val pendingRetries = HashMap<String, PendingRetry>()
+    private var watchedConnectivity: ConnectivityManager? = null
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = networkBack()
+
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+            if (!blocked) networkBack()
+        }
+    }
+
+    private fun scheduleDecryptRetry(context: Context, rawMessage: String, network: Boolean) {
+        val eventId = MatrixPushPayload.parse(rawMessage)?.optString("event_id").orEmpty()
+        if (eventId.isEmpty()) return
+        val retry = synchronized(retryLock) {
+            // The same push again (a redelivery) keeps the retries it has.
+            if (pendingRetries.containsKey(eventId)) return
+            PendingRetry(context.applicationContext, rawMessage, eventId)
+                .also { pendingRetries[eventId] = it }
+        }
+        planNextRetry(retry, network)
+    }
+
+    /** After a failed try: the next one on the schedule, or early when the network returns. */
+    private fun planNextRetry(retry: PendingRetry, network: Boolean) {
+        val offline = network && !isOnline(retry.app)
+        var noteOffline = false
+        val gaveUp = synchronized(retryLock) {
+            if (pendingRetries[retry.eventId] !== retry) return
+            if (retry.attempt >= RETRY_DELAYS_MS.size) {
+                pendingRetries.remove(retry.eventId)
+                updateNetworkWatchLocked(retry.app)
+                true
+            } else {
+                retry.cancelScheduled = retryScheduler.schedule(RETRY_DELAYS_MS[retry.attempt]) {
+                    runRetry(retry, early = false)
+                }
+                retry.waitingForNetwork = offline
+                noteOffline = offline && !retry.notedOffline
+                if (offline) retry.notedOffline = true
+                updateNetworkWatchLocked(retry.app)
+                false
+            }
+        }
+        if (gaveUp) {
+            PushDiagnostics.record(retry.app, PushOutcome.RETRY_GAVE_UP)
+            journalNote(retry, "gave up after ${RETRY_DELAYS_MS.size} retries", closing = true)
+        } else if (noteOffline) {
+            journalNote(retry, "offline: retrying as soon as the network is back", closing = false)
+        }
+    }
+
+    private fun runRetry(retry: PendingRetry, early: Boolean) {
+        val attempt = synchronized(retryLock) {
+            if (pendingRetries[retry.eventId] !== retry || retry.running) return
+            if (early) {
+                retry.cancelEarly = null
+                // Not back after all: keep waiting; the schedule stays.
+                if (!isOnline(retry.app)) {
+                    retry.waitingForNetwork = true
+                    return
+                }
+            }
+            retry.cancelScheduled?.invoke()
+            retry.cancelScheduled = null
+            retry.cancelEarly?.invoke()
+            retry.cancelEarly = null
+            retry.waitingForNetwork = false
+            // Back online: a later offline spell is worth a note of its own.
+            if (early) retry.notedOffline = false
+            retry.running = true
+            retry.attempt += 1
+            retry.attempt
+        }
+        if (early) {
+            PushDiagnostics.record(retry.app, PushOutcome.RETRY_ON_NETWORK)
+            journalNote(retry, "the network is back: retry $attempt now", closing = false)
+        }
+        val result = try {
+            retryDecrypt(retry.app, retry.rawMessage, attempt)
+        } catch (error: Exception) {
+            RetryResult.Stopped("retry $attempt failed: ${error.javaClass.simpleName}")
+        }
+        synchronized(retryLock) { retry.running = false }
+        when (result) {
+            is RetryResult.Failed -> planNextRetry(retry, result.network)
+            is RetryResult.Stopped -> finishRetry(retry, result.reason)
+            RetryResult.Decrypted -> finishRetry(retry, null)
+        }
+    }
+
+    private fun finishRetry(retry: PendingRetry, reason: String?) {
+        synchronized(retryLock) {
+            if (pendingRetries[retry.eventId] === retry) pendingRetries.remove(retry.eventId)
+            retry.cancelScheduled?.invoke()
+            retry.cancelScheduled = null
+            retry.cancelEarly?.invoke()
+            retry.cancelEarly = null
+            retry.waitingForNetwork = false
+            updateNetworkWatchLocked(retry.app)
+        }
+        if (reason != null) journalNote(retry, reason, closing = true)
+    }
+
+    /** The default network is back: the retries waiting for it go now, after a moment. */
+    private fun networkBack() {
+        synchronized(retryLock) {
+            for (retry in pendingRetries.values) {
+                if (!retry.waitingForNetwork || retry.cancelEarly != null || retry.running) continue
+                retry.waitingForNetwork = false
+                retry.cancelEarly = retryScheduler.schedule(NETWORK_SETTLE_MS) {
+                    runRetry(retry, early = true)
+                }
+            }
+        }
+    }
+
+    /** Under [retryLock]: watch the default network while a retry waits for it, only then. */
+    private fun updateNetworkWatchLocked(context: Context) {
+        val waiting = pendingRetries.values.any { it.waitingForNetwork || it.cancelEarly != null }
+        val watched = watchedConnectivity
+        if (waiting && watched == null) {
+            val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+            try {
+                manager.registerDefaultNetworkCallback(networkCallback)
+                watchedConnectivity = manager
+            } catch (error: RuntimeException) {
+                Logger.warn(Logger.tags(TAG), "Cannot watch the network for push retries: ${error.message}")
+            }
+        } else if (!waiting && watched != null) {
+            runCatching { watched.unregisterNetworkCallback(networkCallback) }
+            watchedConnectivity = null
+        }
+    }
+
+    /** Has a default network with internet that this app may use. */
+    internal fun isOnline(context: Context): Boolean {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return true
+        val network = manager.activeNetwork ?: return false
+        val capabilities = manager.getNetworkCapabilities(network) ?: return true
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun journalNote(retry: PendingRetry, text: String, closing: Boolean) {
+        val state = UnifiedPushStateStore(retry.app)
+        val userId = state.pushUserId ?: return
+        val deviceId = state.pushDeviceId ?: return
+        PushPayloadDecryptor.note(retry.app, userId, deviceId, retry.eventId, text, closing)
+    }
+
+    /** Forget every retry (tests). */
+    @VisibleForTesting
+    internal fun clearRetries() {
+        synchronized(retryLock) {
+            for (retry in pendingRetries.values) {
+                retry.cancelScheduled?.invoke()
+                retry.cancelEarly?.invoke()
+            }
+            pendingRetries.clear()
+            runCatching { watchedConnectivity?.unregisterNetworkCallback(networkCallback) }
+            watchedConnectivity = null
+        }
+    }
+
+    /** Stopped, and noted so in the diagnostics. */
+    private fun stopped(context: Context, reason: String): RetryResult {
+        PushDiagnostics.record(context, PushOutcome.RETRY_ABANDONED)
+        return RetryResult.Stopped(reason)
+    }
+
+    /** One retry, number [attempt]: decrypted, still not, or nothing more to do (and why). */
+    internal fun retryDecrypt(context: Context, rawMessage: String, attempt: Int): RetryResult {
+        val notification = MatrixPushPayload.parse(rawMessage)
+            ?: return stopped(context, "the push could not be read")
         val roomId = notification.optString("room_id")
         val userId = notification.optString("user_id")
         val eventId = notification.optString("event_id")
-        if (roomId.isEmpty() || userId.isEmpty() || eventId.isEmpty()) return true
+        if (roomId.isEmpty() || userId.isEmpty() || eventId.isEmpty()) {
+            return stopped(context, "the push names no room, account or event")
+        }
         val state = UnifiedPushStateStore(context)
-        if (!state.showEncryptedContent || userId != state.pushUserId) return true
+        if (!state.showEncryptedContent) return stopped(context, "message text in notifications was turned off")
+        if (userId != state.pushUserId) return stopped(context, "another account gets the pushes now")
         val notifId = roomNotificationId(userId, roomId)
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return true
+        val manager = context.getSystemService(NotificationManager::class.java)
+            ?: return stopped(context, "no notification manager")
         // Read, dismissed, or replaced by the app's own notification: leave it.
-        val active = manager.activeNotifications.firstOrNull { it.id == notifId && it.tag == null } ?: return true
+        val active = manager.activeNotifications.firstOrNull { it.id == notifId && it.tag == null }
+            ?: return stopped(context, "the notification is gone (read or dismissed)")
         val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(active.notification)
-            ?: return true
+            ?: return stopped(context, "the app replaced the notification")
         val index = style.messages.indexOfFirst { it.extras.getString(EVENT_ID_EXTRA) == eventId }
-        if (index < 0) return true
+        if (index < 0) return stopped(context, "the message is no longer in the notification")
 
-        val (clear, outcome) = decryptedEvent(context, notification)
-        if (clear == null) return false
-        PushDiagnostics.record(context, outcome)
-        if (isRing(clear)) return true
+        val decryption = decryptedEvent(context, notification, attempt)
+        val clear = decryption.event
+        if (clear == null) {
+            PushDiagnostics.record(
+                context,
+                if (decryption.network) PushOutcome.RETRY_FAILED_NETWORK else PushOutcome.RETRY_FAILED,
+            )
+            return RetryResult.Failed(decryption.network)
+        }
+        PushDiagnostics.record(context, PushOutcome.RETRY_DECRYPTED)
+        if (isRing(clear)) return RetryResult.Decrypted
         val text = previewText(clear) ?: "New message"
         val old = style.messages[index]
         style.messages[index] = NotificationCompat.MessagingStyle.Message(text, old.timestamp, old.person)
@@ -186,7 +409,7 @@ object UnifiedPushNotifier {
             builder.setContentText(buildBody(notification.optString("sender_display_name"), text))
         }
         NotificationManagerCompat.from(context).notify(notifId, builder.build())
-        return true
+        return RetryResult.Decrypted
     }
 
     /** One line for a decrypted event: the message, or what kind of thing was sent. */
@@ -511,17 +734,26 @@ object UnifiedPushNotifier {
         return ENCRYPTED_PLACEHOLDER
     }
 
+    /** A decrypted event, or none and why. [network]: the homeserver did not answer. */
+    private data class Decryption(
+        val event: JSONObject?,
+        val outcome: PushOutcome,
+        val network: Boolean = false,
+    )
+
+    /** [attempt]: 0 for the push itself, then the retries (for the app's push journal). */
     private fun decryptedEvent(
         context: Context,
-        notification: JSONObject
-    ): Pair<JSONObject?, PushOutcome> {
+        notification: JSONObject,
+        attempt: Int,
+    ): Decryption {
         val state = UnifiedPushStateStore(context)
-        val userId = state.pushUserId ?: return null to PushOutcome.NO_ACCOUNT
-        val deviceId = state.pushDeviceId ?: return null to PushOutcome.NO_ACCOUNT
+        val userId = state.pushUserId ?: return Decryption(null, PushOutcome.NO_ACCOUNT)
+        val deviceId = state.pushDeviceId ?: return Decryption(null, PushOutcome.NO_ACCOUNT)
         val roomId = notification.optString("room_id").takeIf { it.isNotEmpty() }
-            ?: return null to PushOutcome.NO_CONTENT
+            ?: return Decryption(null, PushOutcome.NO_CONTENT)
         val content = notification.optJSONObject("content")
-            ?: return null to PushOutcome.NO_CONTENT
+            ?: return Decryption(null, PushOutcome.NO_CONTENT)
 
         val event = JSONObject()
             .put("type", "m.room.encrypted")
@@ -538,10 +770,11 @@ object UnifiedPushNotifier {
                 deviceId,
                 roomId,
                 event.toString(),
+                attempt,
             )
         ) {
             is PushDecryptResult.Success -> result.clearEventJson
-            is PushDecryptResult.Failure -> return null to result.outcome
+            is PushDecryptResult.Failure -> return Decryption(null, result.outcome, result.network)
         }
 
         val clearEvent = try {
@@ -551,9 +784,9 @@ object UnifiedPushNotifier {
         }
 
         return if (clearEvent == null) {
-            null to PushOutcome.EMPTY_BODY
+            Decryption(null, PushOutcome.EMPTY_BODY)
         } else {
-            clearEvent to PushOutcome.DECRYPTED
+            Decryption(clearEvent, PushOutcome.DECRYPTED)
         }
     }
 

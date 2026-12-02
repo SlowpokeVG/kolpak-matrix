@@ -22,6 +22,12 @@ import {
 const time = (at: number | undefined): string =>
   at ? new Date(at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '';
 
+/** Which step of the push path decrypted it ("copy", the app's own keys, says nothing). */
+const DECRYPTED_BY: Record<string, string> = {
+  device: ' by the notification device',
+  backup: ' from the key backup',
+};
+
 function describe(status: PushKeysStatus | undefined, error: string | undefined): string {
   if (error) return `Could not read the state: ${error}`;
   if (!status) return 'Reading…';
@@ -31,10 +37,14 @@ function describe(status: PushKeysStatus | undefined, error: string | undefined)
   else if (copy) lines.push(`Last copy ${time(copy.at)}: ${copy.added} new, ${copy.ms} ms.`);
   else lines.push('Nothing copied yet.');
   const push = status.lastPush;
+  // The native retries after "Encrypted message" count up from 1; 0 is the push itself.
+  const retry = push?.attempt ? ` (retry ${push.attempt})` : '';
   if (push?.ok) {
-    const by = push.via === 'device' ? ' by the notification device' : '';
-    lines.push(`Last notification decrypted${by} ${time(push.at)}.`);
-  } else if (push) lines.push(`Last notification not decrypted ${time(push.at)}: ${push.error}`);
+    const by = (push.via && DECRYPTED_BY[push.via]) ?? '';
+    lines.push(`Last notification decrypted${by}${retry} ${time(push.at)}.`);
+  } else if (push) {
+    lines.push(`Last notification not decrypted${retry} ${time(push.at)}: ${push.error}`);
+  }
   const { app } = status;
   if (app.syncMode === 'sliding') lines.push('Sync: sliding (paused in the background).');
   else if (app.syncMode) lines.push(`Sync: ${app.syncMode}.`);

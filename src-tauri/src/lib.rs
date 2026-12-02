@@ -17,6 +17,12 @@ mod network;
 #[cfg(all(any(target_os = "android", test), feature = "matrix-crypto"))]
 mod notify_device;
 #[cfg(all(any(target_os = "android", test), feature = "matrix-crypto"))]
+mod push_backup;
+#[cfg(all(any(target_os = "android", test), feature = "matrix-crypto"))]
+mod push_fetch;
+#[cfg(all(any(target_os = "android", test), feature = "matrix-crypto"))]
+mod push_journal;
+#[cfg(all(any(target_os = "android", test), feature = "matrix-crypto"))]
 mod push_keys;
 mod sentry;
 mod share_inbox;
@@ -551,6 +557,10 @@ pub fn run() {
             push_keys::kolpak_push_keys_check,
             #[cfg(all(target_os = "android", feature = "matrix-crypto"))]
             push_keys::kolpak_push_keys_app_report,
+            #[cfg(all(target_os = "android", feature = "matrix-crypto"))]
+            push_journal::kolpak_push_journal,
+            #[cfg(all(target_os = "android", feature = "matrix-crypto"))]
+            push_backup::kolpak_push_backup_key_set,
             #[cfg(all(target_os = "android", feature = "matrix-crypto"))]
             notify_device::kolpak_notify_login,
             #[cfg(all(target_os = "android", feature = "matrix-crypto"))]

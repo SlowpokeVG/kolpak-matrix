@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ResolveInfo
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -25,11 +26,14 @@ class UnifiedPushNotifierTest {
 
     private lateinit var context: Context
     private lateinit var notificationManager: NotificationManager
+    private val realScheduler = UnifiedPushNotifier.retryScheduler
 
     @Before
     fun setup() {
         context = RuntimeEnvironment.getApplication()
         notificationManager = context.getSystemService(NotificationManager::class.java)
+        // Retries are scheduled but not run here (PushRetryTest runs them).
+        UnifiedPushNotifier.retryScheduler = UnifiedPushNotifier.RetryScheduler { _, _ -> {} }
 
         // UnifiedPushNotifier builds its tap intent via
         // packageManager.getLaunchIntentForPackage(); register a fake
@@ -46,6 +50,12 @@ class UnifiedPushNotifierTest {
                 }
             }
         )
+    }
+
+    @After
+    fun tearDown() {
+        UnifiedPushNotifier.clearRetries()
+        UnifiedPushNotifier.retryScheduler = realScheduler
     }
 
     private fun shadowNotificationManager() = shadowOf(notificationManager)
@@ -205,7 +215,7 @@ class UnifiedPushNotifierTest {
         var postedDuringDecryption = true
         mockkObject(PushPayloadDecryptor)
         try {
-            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any()) } answers {
+            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any(), any()) } answers {
                 postedDuringDecryption = shadowNotificationManager().getNotification(null, canonicalId("!enc:example.org")) != null
                 PushDecryptResult.Success("""{"type":"m.room.message","content":{"msgtype":"m.text","body":"decrypted"}}""")
             }
@@ -227,7 +237,7 @@ class UnifiedPushNotifierTest {
         enablePushAccount()
         mockkObject(PushPayloadDecryptor)
         try {
-            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any()) } returns
+            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any(), any()) } returns
                 PushDecryptResult.Failure(PushOutcome.DECRYPT_FAILED)
             val shown = UnifiedPushNotifier.showFromPush(context, encryptedPayload("!enc:example.org", "\$enc"))
             assertEquals(UnifiedPushNotifier.Shown.PLACEHOLDER, shown)
@@ -242,16 +252,19 @@ class UnifiedPushNotifierTest {
         enablePushAccount()
         mockkObject(PushPayloadDecryptor)
         try {
-            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any()) } returns
+            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any(), any()) } returns
                 PushDecryptResult.Failure(PushOutcome.DECRYPT_FAILED)
             val raw = encryptedPayload("!late:example.org", "\$late")
             assertEquals(UnifiedPushNotifier.Shown.PLACEHOLDER, UnifiedPushNotifier.showFromPush(context, raw))
             // Still no key: try again later.
-            assertFalse(UnifiedPushNotifier.retryDecrypt(context, raw))
+            assertEquals(
+                UnifiedPushNotifier.RetryResult.Failed(network = false),
+                UnifiedPushNotifier.retryDecrypt(context, raw, 1),
+            )
 
-            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any()) } returns
+            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any(), any()) } returns
                 PushDecryptResult.Success("""{"type":"m.room.message","content":{"msgtype":"m.text","body":"late text"}}""")
-            assertTrue(UnifiedPushNotifier.retryDecrypt(context, raw))
+            assertEquals(UnifiedPushNotifier.RetryResult.Decrypted, UnifiedPushNotifier.retryDecrypt(context, raw, 2))
             val posted = shadowNotificationManager().getNotification(null, canonicalId("!late:example.org"))!!
             assertTrue(posted.extras.getString(Notification.EXTRA_TEXT)!!.contains("late text"))
             assertEquals(1, posted.extras.getParcelableArray(Notification.EXTRA_MESSAGES)!!.size)
@@ -266,14 +279,17 @@ class UnifiedPushNotifierTest {
         enablePushAccount()
         mockkObject(PushPayloadDecryptor)
         try {
-            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any()) } returns
+            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any(), any()) } returns
                 PushDecryptResult.Failure(PushOutcome.DECRYPT_FAILED)
             val raw = encryptedPayload("!gone:example.org", "\$gone")
             UnifiedPushNotifier.showFromPush(context, raw)
             notificationManager.cancel(canonicalId("!gone:example.org"))
-            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any()) } returns
+            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any(), any()) } returns
                 PushDecryptResult.Success("""{"type":"m.room.message","content":{"body":"too late"}}""")
-            assertTrue(UnifiedPushNotifier.retryDecrypt(context, raw))
+            assertEquals(
+                UnifiedPushNotifier.RetryResult.Stopped("the notification is gone (read or dismissed)"),
+                UnifiedPushNotifier.retryDecrypt(context, raw, 1),
+            )
             assertNull(shadowNotificationManager().getNotification(null, canonicalId("!gone:example.org")))
         } finally {
             unmockkObject(PushPayloadDecryptor)
@@ -321,7 +337,7 @@ class UnifiedPushNotifierTest {
         state.showEncryptedContent = true
         mockkObject(PushPayloadDecryptor)
         try {
-            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any()) } answers {
+            every { PushPayloadDecryptor.decrypt(any(), any(), any(), any(), any(), any()) } answers {
                 state.showEncryptedContent = false
                 PushDecryptResult.Success("""{"content":{"body":"private plaintext"}}""")
             }

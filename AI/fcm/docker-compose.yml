@@ -1,0 +1,45 @@
+# Kolpak's push gateway: Sygnal, relaying the homeserver's pushes to Firebase Cloud Messaging.
+# Setup and checks: AI/FCM-SETUP.md.
+#
+# On the server, one folder (for example /opt/kolpak-push) holds:
+#   docker-compose.yml     this file
+#   sygnal.yaml            from this folder, with your Firebase project id filled in
+#   service-account.json   the key downloaded from the Firebase console (keep it here only)
+# then, in that folder:  docker compose up -d   and   docker compose logs -f sygnal
+
+services:
+  sygnal:
+    # The current release (Docker Hub: matrixdotorg/sygnal). `latest` follows new releases.
+    image: matrixdotorg/sygnal:v0.17.0
+    restart: unless-stopped
+    environment:
+      # Where Sygnal reads its configuration (it takes no command-line options).
+      SYGNAL_CONF: /sygnal/sygnal.yaml
+    volumes:
+      - ./sygnal.yaml:/sygnal/sygnal.yaml:ro
+      - ./service-account.json:/sygnal/service-account.json:ro
+    ports:
+      # Reachable from this machine only; the reverse proxy forwards
+      # https://<homeserver>/_matrix/push/v1/notify to it.
+      - "127.0.0.1:5000:5000"
+    healthcheck:
+      # Sygnal answers 200 on /health. Checked with Python, which the image has (it is based
+      # on python:slim, which has no curl).
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # If the reverse proxy runs in Docker too, drop `ports` above, put Sygnal on the proxy's
+    # network instead and point the proxy at sygnal:5000:
+    # networks:
+    #   - proxy
+
+# networks:
+#   proxy:
+#     external: true
+#     name: the-network-your-reverse-proxy-container-uses

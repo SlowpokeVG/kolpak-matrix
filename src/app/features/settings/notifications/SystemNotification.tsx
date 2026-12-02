@@ -69,6 +69,7 @@ import {
 } from './UnifiedPushTransport';
 import { BackgroundConnectionTile } from '../../../../kolpak/notifications/BackgroundConnectionTile';
 import { PushKeysTile } from '../../../../kolpak/notifications/PushKeysTile';
+import { PushJournalTile } from '../../../../kolpak/notifications/PushJournalTile';
 import { NotifyDeviceTile } from '../../../../kolpak/notifications/NotifyDeviceTile';
 
 type BackgroundPushKind = NotificationTransportProvider;
@@ -1080,6 +1081,8 @@ export function SystemNotification() {
         {/* Kolpak: a way to the Android setting that hides the background-connection entry. */}
         <BackgroundConnectionTile />
         <PushKeysTile />
+        {/* Kolpak: what happened to each recent encrypted push (push_journal.rs). */}
+        <PushJournalTile />
         <NotifyDeviceTile />
       </SequenceCard>
       <SettingToggle

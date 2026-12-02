@@ -13,8 +13,8 @@
 //! cross-signing secrets, and nothing is ever sent anywhere from this store.
 //!
 //! Next to the keys: the room names, which some homeservers leave out of pushes
-//! (`room-names.json`, read by the plugin), and what happened last (`status.json`), shown in
-//! the notification settings.
+//! (`room-names.json`, read by the plugin), what happened last (`status.json`), shown in
+//! the notification settings, and what happened to each recent push (`push_journal.rs`).
 //!
 //! The copy sits apart from the native crypto engine's store (`matrix_crypto`), on purpose:
 //! the app refuses to start the webview's crypto while that one exists.
@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "android")]
 use jni::objects::{JObject, JString};
@@ -38,6 +38,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "android")]
 use tauri::Manager as _;
 
+use crate::notify_device::{self, Budget, DeviceReport};
+use crate::push_journal::{self, AttemptLog, Failure, FailureKind, STEP_COPY, STEP_DEVICE};
+
 /// Under the app's data directory, which is what the plugin passes as `storeDir` (on Android
 /// Tauri's app local data dir and the plugin's `context.dataDir` are the same place).
 const MIRROR_DIR: &str = "kolpak-push-keys";
@@ -45,13 +48,16 @@ const MIRROR_DIR: &str = "kolpak-push-keys";
 const ROOM_NAMES_FILE: &str = "room-names.json";
 const STATUS_FILE: &str = "status.json";
 const STORE_FILE: &str = "push-keys.sqlite3";
+/// Kolpak: a push's whole native attempt, every step and request with its retries: the push
+/// service's thread waits for it before it takes the next push.
+pub(crate) const PUSH_BUDGET: Duration = Duration::from_secs(20);
 
 /// Whether keys were ever copied for this account (the folder alone may hold just a status).
 async fn has_store(dir: &Path) -> bool {
     tokio::fs::metadata(dir.join(STORE_FILE)).await.is_ok()
 }
 
-fn mirror_dir(base: &Path, user_id: &str, device_id: &str) -> PathBuf {
+pub(crate) fn mirror_dir(base: &Path, user_id: &str, device_id: &str) -> PathBuf {
     let account = format!("{user_id}|{device_id}")
         .replace(['/', ':', '|', '\\', '<', '>', '"', '?', '*'], "_");
     base.join(MIRROR_DIR).join(account)
@@ -119,6 +125,9 @@ pub struct PushStatus {
     /// "copy" (the app's copy of its keys) or "device" (the notification device).
     #[serde(default)]
     pub via: Option<String>,
+    /// 0 for the push itself, then the plugin's retries.
+    #[serde(default)]
+    pub attempt: Option<u32>,
 }
 
 /// What the app (the webview) reported about itself: whether it runs at all while in the
@@ -204,7 +213,7 @@ async fn session_count(machine: &OlmMachine) -> Result<usize, String> {
 }
 
 #[cfg(target_os = "android")]
-fn base_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn base_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_local_data_dir()
         .map_err(|e| format!("resolving the app data dir failed: {e}"))
@@ -457,17 +466,17 @@ async fn decrypt(
     device_id: &str,
     room_id: &str,
     event_json: &str,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let dir = mirror_dir(base, user_id, device_id);
     if !has_store(&dir).await {
-        return Err("no keys copied for this account yet".into());
+        return Err(Failure::missing_key("no keys copied for this account yet"));
     }
     let machine = machine_at(&dir, user_id, device_id).await?;
     let room: &RoomId = room_id
         .try_into()
-        .map_err(|e| format!("bad room id: {e}"))?;
+        .map_err(|e| Failure::other(format!("bad room id: {e}")))?;
     let event: Raw<EncryptedEvent> =
-        serde_json::from_str(event_json).map_err(|e| format!("bad event: {e}"))?;
+        serde_json::from_str(event_json).map_err(|e| Failure::other(format!("bad event: {e}")))?;
     let settings = DecryptionSettings {
         sender_device_trust_requirement: TrustRequirement::Untrusted,
     };
@@ -475,12 +484,11 @@ async fn decrypt(
         .decrypt_room_event(&event, room, &settings)
         .await
         .map(|decrypted| decrypted.event.json().get().to_owned())
-        .map_err(|error| error.to_string())
+        .map_err(notify_device::megolm_failure)
 }
 
-/// Decrypt for the push path and remember how it went.
-/// The copy of the app's keys first (local and quick), then the notification device, which
-/// fetches a missing key itself (src/notify_device.rs). Says which one did it.
+/// Decrypt the way a push is decrypted, without keeping a journal (the settings' check).
+/// Says which step decrypted it.
 pub(crate) async fn decrypt_any(
     base: &Path,
     user_id: &str,
@@ -488,44 +496,122 @@ pub(crate) async fn decrypt_any(
     room_id: &str,
     event_json: &str,
 ) -> Result<(String, &'static str), String> {
-    let copy_error = match decrypt(base, user_id, device_id, room_id, event_json).await {
-        Ok(clear) => return Ok((clear, "copy")),
-        Err(error) => error,
+    decrypt_steps(
+        base,
+        user_id,
+        device_id,
+        room_id,
+        event_json,
+        &mut AttemptLog::new(0),
+    )
+    .await
+    .map_err(|failure| failure.message)
+}
+
+/// Decrypt for the push path: the copy of the app's keys first (local and quick), then the
+/// notification device, which fetches a missing key itself (src/notify_device.rs), all
+/// within `PUSH_BUDGET`. Each step goes into `steps`, for the push journal; another step is
+/// one more `steps.run(name, …)`. Says which step decrypted it.
+pub(crate) async fn decrypt_steps(
+    base: &Path,
+    user_id: &str,
+    device_id: &str,
+    room_id: &str,
+    event_json: &str,
+    steps: &mut AttemptLog,
+) -> Result<(String, &'static str), Failure> {
+    let budget = Budget::new(PUSH_BUDGET);
+    let copy = steps
+        .run(
+            STEP_COPY,
+            decrypt(base, user_id, device_id, room_id, event_json),
+        )
+        .await;
+    let copy_failure = match copy {
+        Ok(clear) => return Ok((clear, STEP_COPY)),
+        Err(failure) => failure,
     };
-    match crate::notify_device::decrypt_event(base, user_id, room_id, event_json).await {
-        Ok(clear) => Ok((clear, "device")),
-        Err(device_error) => Err(format!(
-            "{copy_error} (notification device: {device_error})"
+    let started = Instant::now();
+    let mut report = DeviceReport::default();
+    let device =
+        notify_device::decrypt_event(base, user_id, room_id, event_json, budget, &mut report).await;
+    steps.record(STEP_DEVICE, started, &device, report.detail());
+    match device {
+        Ok(clear) => Ok((clear, STEP_DEVICE)),
+        Err(device_failure) => Err(Failure::new(
+            FailureKind::of_all([copy_failure.kind, device_failure.kind]),
+            format!("{copy_failure} (notification device: {device_failure})"),
         )),
     }
 }
 
+/// What the plugin gets back for a push (`PushPayloadDecryptor.parseReply`): the clear event
+/// and the step that decrypted it, or why not and what kind of failure it was ("network"
+/// makes it retry as soon as the phone is online again).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PushReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clear: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    via: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+}
+
+/// One go at a push: `attempt` 0 for the push itself, then the plugin's retries. Decrypts and
+/// remembers how it went, in the status (the last push) and in the journal (every push).
 async fn decrypt_push(
     base: &Path,
     user_id: &str,
     device_id: &str,
     room_id: &str,
     event_json: &str,
-) -> Option<String> {
-    let result = decrypt_any(base, user_id, device_id, room_id, event_json).await;
+    attempt: u32,
+) -> PushReply {
+    let mut steps = AttemptLog::new(attempt);
+    let result = decrypt_steps(base, user_id, device_id, room_id, event_json, &mut steps).await;
+    let dir = mirror_dir(base, user_id, device_id);
+    let (via, kind) = match &result {
+        Ok((_, via)) => (Some(*via), None),
+        Err(failure) => (None, Some(failure.kind)),
+    };
+    let event_id = serde_json::from_str::<serde_json::Value>(event_json)
+        .ok()
+        .and_then(|event| event["event_id"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    push_journal::record_attempt(&dir, &event_id, steps.finish(via, kind));
     let push = PushStatus {
         at: now_ms(),
         ok: result.is_ok(),
-        error: result.as_ref().err().cloned(),
-        via: result.as_ref().ok().map(|(_, via)| (*via).to_owned()),
+        error: result.as_ref().err().map(|failure| failure.message.clone()),
+        via: via.map(str::to_owned),
+        attempt: Some(attempt),
     };
-    if let Err(error) = &result {
-        log::info!("push could not be decrypted: {error}");
+    if let Err(failure) = &result {
+        log::info!("push (attempt {attempt}) could not be decrypted: {failure}");
     }
-    update_status(&mirror_dir(base, user_id, device_id), |status| {
-        status.last_push = Some(push)
-    });
-    result.ok().map(|(clear, _)| clear)
+    update_status(&dir, |status| status.last_push = Some(push));
+    match result {
+        Ok((clear, via)) => PushReply {
+            clear: Some(clear),
+            via: Some(via.to_owned()),
+            ..Default::default()
+        },
+        Err(failure) => PushReply {
+            error: Some(failure.message),
+            kind: Some(failure.kind.as_str().to_owned()),
+            ..Default::default()
+        },
+    }
 }
 
 /// `PushPayloadDecryptor.nativeDecryptPush` in the notifications plugin
 /// (crates/tauri-plugin-notifications): called on the push service's thread, possibly in a
-/// process the webview never started in. Returns the clear event JSON or null.
+/// process the webview never started in, for the push (`attempt` 0) and for each retry.
+/// Returns the `PushReply` as JSON.
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_app_tauri_notification_PushPayloadDecryptor_nativeDecryptPush<
@@ -538,6 +624,7 @@ pub extern "system" fn Java_app_tauri_notification_PushPayloadDecryptor_nativeDe
     device_id: JString<'caller>,
     room_id: JString<'caller>,
     event_json: JString<'caller>,
+    attempt: jni::sys::jint,
 ) -> JObject<'caller> {
     env.with_env(|env| -> jni::errors::Result<JObject<'caller>> {
         let store_dir = store_dir.try_to_string(env)?;
@@ -545,17 +632,47 @@ pub extern "system" fn Java_app_tauri_notification_PushPayloadDecryptor_nativeDe
         let device_id = device_id.try_to_string(env)?;
         let room_id = room_id.try_to_string(env)?;
         let event_json = event_json.try_to_string(env)?;
-        let clear = tauri::async_runtime::block_on(decrypt_push(
+        let reply = tauri::async_runtime::block_on(decrypt_push(
             Path::new(&store_dir),
             &user_id,
             &device_id,
             &room_id,
             &event_json,
+            u32::try_from(attempt).unwrap_or(0),
         ));
-        match clear {
-            Some(json) => Ok(env.new_string(json)?.into()),
-            None => Ok(JObject::null()),
-        }
+        let json = serde_json::to_string(&reply).unwrap_or_default();
+        Ok(env.new_string(json)?.into())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// `PushPayloadDecryptor.nativePushNote`: the plugin's word on a push, for the journal (it
+/// waits for the network; or why it stopped retrying, `closing`).
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_app_tauri_notification_PushPayloadDecryptor_nativePushNote<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    store_dir: JString<'caller>,
+    user_id: JString<'caller>,
+    device_id: JString<'caller>,
+    event_id: JString<'caller>,
+    text: JString<'caller>,
+    closing: jni::sys::jboolean,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let store_dir = store_dir.try_to_string(env)?;
+        let user_id = user_id.try_to_string(env)?;
+        let device_id = device_id.try_to_string(env)?;
+        let event_id = event_id.try_to_string(env)?;
+        let text = text.try_to_string(env)?;
+        push_journal::note(
+            &mirror_dir(Path::new(&store_dir), &user_id, &device_id),
+            &event_id,
+            &text,
+            closing,
+        );
+        Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>()
 }
@@ -615,9 +732,11 @@ mod tests {
         .to_string();
 
         // Nothing copied yet: no answer, a reason, and no store created.
-        assert!(decrypt_push(&base, bob, dev, room.as_str(), &event)
-            .await
-            .is_none());
+        let reply = decrypt_push(&base, bob, dev, room.as_str(), &event, 0).await;
+        assert_eq!(reply.clear, None);
+        // No key in the copy, no notification device: retry later, not when online.
+        assert_eq!(reply.kind.as_deref(), Some("missing_key"));
+        assert!(reply.error.unwrap().contains("no keys copied"));
         assert!(!mirror_dir(&base, bob, dev).join(STORE_FILE).exists());
         assert!(known_sessions(&base, bob, dev).await.unwrap().is_empty());
         let failed = check(&base, bob, dev, room.as_str(), &event).await;
@@ -639,12 +758,40 @@ mod tests {
             vec![session_id]
         );
 
-        let clear = decrypt_push(&base, bob, dev, room.as_str(), &event)
-            .await
-            .expect("decrypted");
-        let clear: Value = serde_json::from_str(&clear).unwrap();
+        // The plugin's first retry.
+        let reply = decrypt_push(&base, bob, dev, room.as_str(), &event, 1).await;
+        assert_eq!(reply.via.as_deref(), Some("copy"));
+        let clear: Value = serde_json::from_str(&reply.clear.expect("decrypted")).unwrap();
         assert_eq!(clear["content"]["body"], "дать пососать");
         assert_eq!(clear["type"], "m.room.message");
+
+        // The journal has the push and its retry, step by step, and no message text.
+        let journal = push_journal::read(&mirror_dir(&base, bob, dev));
+        assert_eq!(journal.entries.len(), 1);
+        let entry = &journal.entries[0];
+        assert_eq!(entry.event, "$event");
+        assert_eq!(entry.outcome, push_journal::OUTCOME_DECRYPTED);
+        assert_eq!(entry.via.as_deref(), Some(STEP_COPY));
+        let attempts: Vec<_> = entry.attempts.iter().map(|a| (a.n, a.ok)).collect();
+        assert_eq!(attempts, [(0, false), (1, true)]);
+        let first = &entry.attempts[0];
+        assert_eq!(first.kind.as_deref(), Some("missing_key"));
+        let steps: Vec<_> = first.steps.iter().map(|step| step.name.as_str()).collect();
+        assert_eq!(steps, [STEP_COPY, STEP_DEVICE]);
+        assert_eq!(
+            first.steps[1].error.as_deref(),
+            Some("no notification device")
+        );
+        assert_eq!(entry.attempts[1].steps.len(), 1);
+        let raw =
+            std::fs::read_to_string(mirror_dir(&base, bob, dev).join(push_journal::JOURNAL_FILE))
+                .unwrap();
+        assert!(!raw.contains("пососать"));
+        let ciphertext = serde_json::to_value(&encrypted.content).unwrap()["ciphertext"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!raw.contains(&ciphertext));
 
         let checked = check(&base, bob, dev, room.as_str(), &event).await;
         assert!(checked.ok);
@@ -657,12 +804,15 @@ mod tests {
         assert!(status.app.last_push_seen.is_some());
         assert!(status.app.last_background_run.is_none());
         assert_eq!(status.last_copy.unwrap().offered, 1);
-        assert!(status.last_push.unwrap().ok);
+        let last_push = status.last_push.unwrap();
+        assert!(last_push.ok);
+        assert_eq!(last_push.attempt, Some(1));
 
         // A machine opened afresh (another process) reads the same copy.
         machines().lock().unwrap().clear();
-        assert!(decrypt_push(&base, bob, dev, room.as_str(), &event)
+        assert!(decrypt_push(&base, bob, dev, room.as_str(), &event, 0)
             .await
+            .clear
             .is_some());
 
         let _ = std::fs::remove_dir_all(&base);
@@ -685,6 +835,29 @@ mod tests {
         assert_eq!(checked.error, None);
         assert_eq!(checked.body.as_deref(), Some("через wasm"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// What `PushPayloadDecryptor.parseReply` reads.
+    #[test]
+    fn the_reply_says_what_the_plugin_needs() {
+        let decrypted = PushReply {
+            clear: Some(r#"{"type":"m.room.message"}"#.into()),
+            via: Some(STEP_DEVICE.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&decrypted).unwrap(),
+            json!({ "clear": r#"{"type":"m.room.message"}"#, "via": "device" })
+        );
+        let failed = PushReply {
+            error: Some("sync: error sending request".into()),
+            kind: Some(FailureKind::Network.as_str().into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&failed).unwrap(),
+            json!({ "error": "sync: error sending request", "kind": "network" })
+        );
     }
 
     #[tokio::test]

@@ -10,7 +10,19 @@ internal enum class PushOutcome {
     NO_CONTENT,
     NO_NATIVE_LIB,
     DECRYPT_FAILED,
+    // Kolpak: the key could not be fetched, the homeserver did not answer.
+    DECRYPT_FAILED_NETWORK,
     EMPTY_BODY,
+    // Kolpak: the native retries after "Encrypted message" (UnifiedPushNotifier).
+    RETRY_DECRYPTED,
+    RETRY_FAILED,
+    RETRY_FAILED_NETWORK,
+    /** A retry run early because the network came back. */
+    RETRY_ON_NETWORK,
+    /** Retrying stopped: the notification was read, dismissed or replaced first. */
+    RETRY_ABANDONED,
+    /** Retrying stopped: all retries used. */
+    RETRY_GAVE_UP,
     EMBEDDED_STARTED,
     EMBEDDED_READY,
     EMBEDDED_SOCKET_FAILED,
