@@ -28,10 +28,17 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import org.unifiedpush.android.connector.UnifiedPush
 import java.util.ArrayDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 const val LOCAL_NOTIFICATIONS = "permissionState"
 private const val MAX_PENDING_ACTIONS = 32
 private const val PUSH_REGISTRATION_TIMEOUT_MS = 30_000L
+
+/** Kolpak: how long an FCM push waits for the main thread to say whether the webview takes it. */
+private const val MAIN_THREAD_WAIT_MS = 2_000L
 
 @InvokeArg
 class PluginConfig {
@@ -136,6 +143,8 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
     var phase: PushRegistrationPhase,
     val invoke: Invoke,
     val generation: Long,
+    /** Kolpak: the transport in use when the registration began. */
+    val previousProvider: String?,
     var timeout: Runnable? = null,
     var embeddedPreviousRegistration: UnifiedPushStateStore.Registration? = null,
   )
@@ -173,6 +182,72 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
     var instance: NotificationPlugin? = null
 
     const val EMBEDDED_DISTRIBUTOR = "embedded-websocket"
+
+    /** Kolpak: starts the rejection of an "fcm" registration that FCM cannot serve here. */
+    const val FCM_UNAVAILABLE = "Native push (FCM) is unavailable"
+
+    private const val MAIN_PENDING = 0
+    private const val MAIN_TAKEN = 1
+    private const val MAIN_ABANDONED = 2
+
+    /**
+     * Kolpak: an FCM data message (TauriFirebaseMessagingService, gms builds), handled like a
+     * UnifiedPush push (UnifiedPushReceiver.onMessage). Sygnal's flat string map becomes the
+     * JSON a UnifiedPush push carries first ([MatrixPushPayload.fromFcmData]). While the app
+     * is on screen the webview takes it; otherwise the native path posts it, here, and offers
+     * it to the webview only when it could say no more than "Encrypted message". A push for a
+     * token this device no longer delivers with (another transport took over) is dropped.
+     *
+     * Blocks while the notification is built: call it on the message's own worker thread.
+     */
+    fun handleFcmMessage(context: Context, data: Map<String, String>) {
+      if (!BuildConfig.ENABLE_PUSH_NOTIFICATIONS || data.isEmpty()) return
+      if (UnifiedPushStateStore(context).activeProvider != "fcm") return
+      val body = MatrixPushPayload.fromFcmData(data) ?: return
+      val toWebview = askMainThread {
+        val plugin = instance
+        plugin != null && plugin.canDeliverPushToWebview() && plugin.isAppOnScreen() &&
+          plugin.onFcmMessage(body)
+      }
+      if (toWebview) return
+      val shown = try {
+        UnifiedPushNotifier.showFromPush(context.applicationContext, body)
+      } catch (error: Exception) {
+        Logger.error(Logger.tags(TAG), "Could not show an FCM push", error)
+        return
+      }
+      if (shown == UnifiedPushNotifier.Shown.PLACEHOLDER) {
+        Handler(Looper.getMainLooper()).post {
+          runCatching { instance?.takeIf { it.canDeliverPushToWebview() }?.onFcmMessage(body) }
+        }
+      }
+    }
+
+    /**
+     * Kolpak: runs [block] on the main thread, where the plugin's webview state lives, and
+     * waits for its answer. False when the main thread does not get to it within
+     * [MAIN_THREAD_WAIT_MS]; the block is then skipped, so the webview and the native path
+     * do not both take the push.
+     */
+    private fun askMainThread(block: () -> Boolean): Boolean {
+      if (Looper.myLooper() == Looper.getMainLooper()) return runCatching(block).getOrDefault(false)
+      val state = AtomicInteger(MAIN_PENDING)
+      val answer = AtomicBoolean(false)
+      val done = CountDownLatch(1)
+      Handler(Looper.getMainLooper()).post {
+        if (!state.compareAndSet(MAIN_PENDING, MAIN_TAKEN)) return@post
+        try {
+          answer.set(block())
+        } catch (_: Exception) {
+        } finally {
+          done.countDown()
+        }
+      }
+      if (done.await(MAIN_THREAD_WAIT_MS, TimeUnit.MILLISECONDS)) return answer.get()
+      if (state.compareAndSet(MAIN_PENDING, MAIN_ABANDONED)) return false
+      // The main thread started on it just now; it only hands a string to the webview.
+      return done.await(MAIN_THREAD_WAIT_MS, TimeUnit.MILLISECONDS) && answer.get()
+    }
 
     fun triggerNotification(notification: Notification, source: String = "local") {
       val data = JSObject()
@@ -491,9 +566,10 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
       invoke.reject("Push registration already in progress")
       return
     }
-    // Both transports now run through UnifiedPush and are told apart by their distributor,
-    // so switching between them is a re-registration rather than a conflict.
+    // Switching between transports is a re-registration rather than a conflict: the one that
+    // registers last becomes the active provider.
     val distributor = if (provider == "fcm") null else UnifiedPush.getSavedDistributor(activity)
+    val previousProvider = unifiedPushState.activeProvider
 
     args.userId?.takeIf { it.isNotEmpty() }?.let { unifiedPushState.pushUserId = it }
     args.deviceId?.takeIf { it.isNotEmpty() }?.let { unifiedPushState.pushDeviceId = it }
@@ -506,7 +582,8 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
       distributor,
       PushRegistrationPhase.PERMISSION,
       invoke,
-      ++unifiedPushGeneration
+      ++unifiedPushGeneration,
+      previousProvider,
     )
     schedulePushRegistrationTimeout()
 
@@ -537,11 +614,29 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
     // Re-read: the saved distributor may be gone, in which case register() sends
     // no broadcast and we'd wait out the timeout. Fall through to selection.
     if (registration.provider == "fcm") {
+      // Kolpak: Firebase's registration token whenever FCM can deliver here (Firebase in the
+      // build, Google Play services on the phone): the pushkey of an `http` pusher for a
+      // Sygnal `gcm` app (AI/FCM-SETUP.md). The answer has no p256dh/auth, so the webview
+      // registers that pusher, not a Web Push one.
+      val fcmUnavailable = FcmBridge.unavailableReason(activity)
+      if (fcmUnavailable == null) {
+        registration.phase = PushRegistrationPhase.FCM
+        getFirebaseToken(registration)
+        return
+      }
+      // Without a Firebase configuration, UnifiedPush's embedded FCM distributor below, when
+      // the build has it (gms flavour). Otherwise nothing can answer: say why at once rather
+      // than after the registration timeout.
+      if (FcmBridge.isConfigured(activity) || !hasEmbeddedFcmDistributor()) {
+        finishPushRegistrationError("$FCM_UNAVAILABLE: $fcmUnavailable")
+        return
+      }
       registration.phase = PushRegistrationPhase.UNIFIED_PUSH
       registration.distributor = activity.packageName
       try {
-        // The embedded FCM distributor needs no google-services.json: it takes a VAPID
-        // key at runtime, so native push works on builds without Firebase config.
+        // The embedded FCM distributor needs no google-services.json: it takes a VAPID key at
+        // runtime and gives a Web Push endpoint through FCM, for a `webpush` app at the push
+        // gateway (or MSC4174), not the token a Sygnal `gcm` app needs.
         UnifiedPush.saveDistributor(activity, activity.packageName)
         UnifiedPush.register(
           activity,
@@ -620,6 +715,7 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
     }
 
     fcmToken?.let {
+      retireForFcm()
       unifiedPushState.activeProvider = "fcm"
       val result = JSObject()
       result.put("deviceToken", it)
@@ -627,14 +723,54 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
       return
     }
 
-    // No Firebase config: FCM can never resolve, so skip the token timeout.
-    if (!fcmConfigured() && startEmbeddedPushRegistration(registration)) return
+    // No Firebase config, or no Google Play services: FCM can never resolve, so skip the
+    // token timeout.
+    if (FcmBridge.unavailableReason(activity) != null && startEmbeddedPushRegistration(registration)) return
 
     registration.phase = PushRegistrationPhase.FCM
     getFirebaseToken(registration)
   }
 
-  private fun fcmConfigured(): Boolean = FcmBridge.isConfigured(activity)
+  /** Kolpak: UnifiedPush's embedded FCM distributor is in the build: our own package answers as one. */
+  private fun hasEmbeddedFcmDistributor(): Boolean =
+    try {
+      UnifiedPush.getDistributors(activity).contains(activity.packageName)
+    } catch (_: Exception) {
+      false
+    }
+
+  /**
+   * Kolpak: FCM takes over from whatever delivered before. The built-in distributor's socket
+   * stops, and the "Background connection" notification with it; its topic is kept (the rest
+   * of its state is not), so going back to it reuses the same endpoint without replaying what
+   * came meanwhile. An installed distributor drops our registration. The webview removes
+   * their pushers from the homeserver.
+   */
+  private fun retireForFcm() {
+    EmbeddedPushService.stop(activity)
+    when (unifiedPushState.activeProvider) {
+      "unifiedpush" -> retireUnifiedPush(unifiedPushState.activeInstance ?: UnifiedPushStateStore.INSTANCE)
+      "embedded" -> unifiedPushState.clearRegistration(keepEmbeddedTopic = true)
+    }
+  }
+
+  /**
+   * Kolpak: whether FCM can deliver here (Firebase in the build, Google Play services on the
+   * phone), and why not. The webview's "Auto" transport uses FCM when it can, and UnifiedPush
+   * (the built-in distributor or a distributor app) otherwise.
+   */
+  @Command
+  fun isFcmAvailable(invoke: Invoke) {
+    val reason = if (BuildConfig.ENABLE_PUSH_NOTIFICATIONS) {
+      FcmBridge.unavailableReason(activity)
+    } else {
+      "push notifications are disabled in this build"
+    }
+    val result = JSObject()
+    result.put("available", reason == null)
+    reason?.let { result.put("reason", it) }
+    invoke.resolve(result)
+  }
 
   /** Returns false when no gateway is configured, leaving the caller to report why. */
   private fun startEmbeddedPushRegistration(registration: PushRegistration): Boolean {
@@ -909,6 +1045,21 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
     return true
   }
 
+  /**
+   * Kolpak: an FCM push for the webview's push-message listener, in the form a UnifiedPush one
+   * has (see [handleFcmMessage]). False when FCM is not this device's transport or nothing
+   * listens.
+   */
+  fun onFcmMessage(content: String): Boolean {
+    if (unifiedPushState.activeProvider != "fcm" || !hasPushMessageListener) return false
+    val data = JSObject()
+    data.put("message", content)
+    data.put("transport", "fcm")
+    data.put("instance", UnifiedPushStateStore.INSTANCE)
+    trigger("push-message", data)
+    return true
+  }
+
   private fun triggerUnifiedPushToken(endpoint: String, p256dh: String?, auth: String?, mode: String) {
     val data = JSObject()
     data.put("token", endpoint)
@@ -943,6 +1094,7 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
       }
       if (outcome is FcmTokenResult.Success) {
         fcmToken = outcome.token
+        retireForFcm()
         unifiedPushState.activeProvider = "fcm"
         val result = JSObject()
         result.put("deviceToken", outcome.token)
@@ -956,6 +1108,16 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
     pendingPushRegistration = null
     registration.timeout?.let { mainHandler.removeCallbacks(it) }
     registration.embeddedPreviousRegistration = null
+    // Kolpak: the built-in distributor's socket, and its "Background connection" notification,
+    // run only while it is the transport; it does not notice another one taking over.
+    if (unifiedPushState.activeProvider != "embedded") EmbeddedPushService.stop(activity)
+    // Kolpak: another transport took over from FCM. The Firebase token goes too, so a pusher
+    // the webview could not remove is refused by Firebase instead of waking the app for
+    // nothing (its pushes are dropped once FCM is not the active provider).
+    if (registration.previousProvider == "fcm" && unifiedPushState.activeProvider != "fcm") {
+      fcmToken = null
+      FcmBridge.deleteToken { }
+    }
     registration.invoke.resolve(result)
   }
 
@@ -1010,40 +1172,18 @@ class NotificationPlugin(private val activity: Activity): Plugin(activity) {
   fun handleNewToken(token: String) {
     if (!BuildConfig.ENABLE_PUSH_NOTIFICATIONS) return
 
-    if (unifiedPushState.activeProvider != "fcm") return
-    fcmToken = token
-    // Trigger push-token event to notify the frontend about the token
-    val data = JSObject()
-    data.put("token", token)
-    trigger("push-token", data)
-  }
-
-  // Called by TauriFirebaseMessagingService when a push message is received
-  fun triggerPushMessage(pushData: Map<String, Any>) {
-    if (!BuildConfig.ENABLE_PUSH_NOTIFICATIONS) return
-    if (unifiedPushState.activeProvider != "fcm") return
-
-    val data = JSObject()
-    for ((key, value) in pushData) {
-      when (value) {
-        is String -> data.put(key, value)
-        is Int -> data.put(key, value)
-        is Long -> data.put(key, value)
-        is Double -> data.put(key, value)
-        is Boolean -> data.put(key, value)
-        is Map<*, *> -> {
-          val nestedObj = JSObject()
-          @Suppress("UNCHECKED_CAST")
-          val map = value as Map<String, Any>
-          for ((k, v) in map) {
-            nestedObj.put(k, v.toString())
-          }
-          data.put(key, nestedObj)
-        }
-        else -> data.put(key, value.toString())
-      }
+    // Kolpak: Firebase calls this on its own worker thread; the plugin's state lives on the
+    // main one. The webview registers its pusher again with the new token ("provider" tells
+    // it apart from a UnifiedPush endpoint). Pushes themselves go through handleFcmMessage,
+    // which gives the webview the same "push-message" as a UnifiedPush push.
+    mainHandler.post {
+      if (unifiedPushState.activeProvider != "fcm") return@post
+      fcmToken = token
+      val data = JSObject()
+      data.put("token", token)
+      data.put("provider", "fcm")
+      trigger("push-token", data)
     }
-    trigger("push-message", data)
   }
 
   @Command

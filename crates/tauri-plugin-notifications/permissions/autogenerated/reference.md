@@ -35,6 +35,7 @@ It allows all notification related features.
 - `allow-set-push-message-listener-active`
 - `allow-set-encrypted-content-allowed`
 - `allow-take-push-diagnostics`
+- `allow-is-fcm-available`
 - `allow-is-ignoring-battery-optimizations`
 - `allow-request-ignore-battery-optimizations`
 - `allow-list-distributors`
@@ -254,6 +255,32 @@ Enables the get_pending command without any pre-configured scope.
 <td>
 
 Denies the get_pending command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`notifications:allow-is-fcm-available`
+
+</td>
+<td>
+
+Enables the is_fcm_available command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`notifications:deny-is-fcm-available`
+
+</td>
+<td>
+
+Denies the is_fcm_available command without any pre-configured scope.
 
 </td>
 </tr>

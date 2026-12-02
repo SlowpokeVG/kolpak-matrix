@@ -59,6 +59,13 @@ import {
   type UnifiedPushTransportConfigInput,
 } from './UnifiedPushNotifications';
 import { getWebPushServerSupport } from './webPushSupport';
+import { isNativePushConfigured } from './NativePushNotifications';
+import {
+  activateAndroidAuto,
+  nativePushPreferred,
+  preferNativePush,
+  useFcmAvailability,
+} from './androidPushTransport';
 import { deliveryRouteDetail, deliveryRouteSummary, describeDeliveryRoute } from './deliveryRoute';
 import { normalizeErrorMessage } from './UnifiedPushTransport';
 import {
@@ -389,18 +396,27 @@ function BackgroundPushNotificationSetting() {
     pushTransportMode,
     runtimePlatform
   );
+  // Kolpak: whether Firebase can deliver here: "Auto" uses it when config.json names its
+  // gateway (androidPushTransport.ts), and "Native" says why it cannot.
+  const fcm = useFcmAvailability(runtimePlatform === 'android');
+  const preferNative =
+    runtimePlatform === 'android' &&
+    nativePushPreferred(isNativePushConfigured(clientConfig, pushNotifyUrlOverride), fcm) === true;
   const preferredKind = resolvePreferredNotificationTransportProvider(
     selectedTransportMode,
-    runtimePlatform
+    runtimePlatform,
+    preferNative
   );
   const effectiveKind = backgroundPushEnabled
     ? (backgroundPushProvider ?? preferredKind)
     : preferredKind;
   const effectivePushTransport = mergePushConfig(pushTransportDefaults, pushTransportOverride);
   const backgroundPushSupported = supportedModes.length > 0;
+  // Kolpak: the UnifiedPush settings do nothing while "Auto" delivers through Firebase.
   const showUnifiedPushSettings =
     runtimePlatform === 'android' &&
-    (selectedTransportMode === 'auto' || selectedTransportMode === 'unifiedpush');
+    (selectedTransportMode === 'unifiedpush' ||
+      (selectedTransportMode === 'auto' && effectiveKind !== 'native'));
   const nativePushConfigError =
     effectiveKind === 'native' ? getNativePushConfigError(clientConfig) : null;
   const modeOptions = supportedModes.map((mode) => ({
@@ -633,40 +649,30 @@ function BackgroundPushNotificationSetting() {
     await disableNativePush(mx, clientConfig);
   };
 
-  const activateAndroidAutoTransport = async (): Promise<BackgroundPushKind> => {
-    const nativeFallback = async (failureReason: string): Promise<BackgroundPushKind> => {
-      const configError = getNativePushConfigError(clientConfig);
-      if (configError) {
-        throw new Error(`${failureReason} Native push fallback is unavailable: ${configError}`);
-      }
+  // Kolpak: Firebase first when it can deliver here (androidPushTransport.ts): no connection of
+  // the app's own, so no "Background connection" notification. UnifiedPush when it cannot, and
+  // when Firebase fails; NotificationTransportRuntimeFeature then leaves UnifiedPush alone until
+  // the next start.
+  const activateAndroidAutoTransport = (): Promise<BackgroundPushKind> =>
+    activateAndroidAuto({
+      preferNative: () => preferNativePush(clientConfig, pushNotifyUrlOverride),
+      activateNative: () => activateTransport('native'),
+      activateUnifiedPush: async () => {
+        const distributor = await ensureConfiguredUnifiedPushDistributor();
+        if (!distributor) {
+          const chosen = selectedDistributor || pushTransportOverride.unifiedPushDistributor;
+          throw new Error(
+            chosen
+              ? 'The selected UnifiedPush distributor is unavailable. Open it once, or choose another distributor.'
+              : 'UnifiedPush is not configured.'
+          );
+        }
 
-      await activateTransport('native');
-      return 'native';
-    };
-
-    const distributor = await ensureConfiguredUnifiedPushDistributor();
-    if (!distributor) {
-      const chosen = selectedDistributor || pushTransportOverride.unifiedPushDistributor;
-      if (chosen) {
-        throw new Error(
-          'The selected UnifiedPush distributor is unavailable. Open it once, or choose another distributor.'
-        );
-      }
-      return nativeFallback('UnifiedPush is not configured.');
-    }
-
-    const result = await tryEnableUnifiedPush(mx, buildUnifiedPushTransportConfig());
-    if (result.status === 'registered') {
-      setUnifiedPushEndpointState(buildRegisteredUnifiedPushState(result));
-      return 'unifiedpush';
-    }
-
-    if (result.status === 'temp-unavailable') {
-      throw new Error(result.error);
-    }
-
-    return nativeFallback(result.error);
-  };
+        const result = await tryEnableUnifiedPush(mx, buildUnifiedPushTransportConfig());
+        if (result.status !== 'registered') throw new Error(result.error);
+        setUnifiedPushEndpointState(buildRegisteredUnifiedPushState(result));
+      },
+    });
 
   const activateMode = async (
     mode: NotificationTransportMode,
@@ -682,10 +688,9 @@ function BackgroundPushNotificationSetting() {
       throw new Error('Selected transport is not available on this platform.');
     }
 
+    // Kolpak: no shortcut for a current UnifiedPush here: a mode change has already
+    // deactivated it (switchBackgroundPushTransport), and "Auto" may now mean Firebase.
     if (normalizedMode === 'auto' && runtimePlatform === 'android') {
-      if (currentKind === 'unifiedpush') {
-        return 'unifiedpush';
-      }
       return activateAndroidAutoTransport();
     }
 
@@ -729,7 +734,8 @@ function BackgroundPushNotificationSetting() {
       if (backgroundPushEnabled) {
         const plannedKind = resolvePreferredNotificationTransportProvider(
           normalizeNotificationTransportMode(nextMode, runtimePlatform),
-          runtimePlatform
+          runtimePlatform,
+          preferNative
         );
         if (plannedKind !== previousKind) {
           const nextKind = await switchBackgroundPushTransport({
@@ -791,6 +797,11 @@ function BackgroundPushNotificationSetting() {
           gatewayUrl: upEndpoint?.gatewayUrl,
           endpoint: upEndpoint?.endpoint,
           embedded: upEndpoint?.distributor === EMBEDDED_WEBSOCKET_DISTRIBUTOR,
+          // Kolpak: a Firebase token rather than a Web Push URL (androidPushTransport.ts).
+          firebase:
+            runtimePlatform === 'android' &&
+            effectiveKind === 'native' &&
+            !upEndpoint?.endpoint?.startsWith('https://'),
         })
       : undefined;
 
@@ -819,6 +830,22 @@ function BackgroundPushNotificationSetting() {
       return (
         <Text as="span" style={{ color: color.Warning.Main }} size="T200">
           {nativePushConfigError}
+        </Text>
+      );
+    }
+
+    // Kolpak: "Native" on a phone or build where Firebase cannot deliver (a Web Push endpoint
+    // through UnifiedPush's embedded FCM distributor is not that).
+    if (
+      runtimePlatform === 'android' &&
+      effectiveKind === 'native' &&
+      fcm &&
+      !fcm.available &&
+      !upEndpoint?.endpoint?.startsWith('https://')
+    ) {
+      return (
+        <Text as="span" style={{ color: color.Warning.Main }} size="T200">
+          {`Native push (FCM) is unavailable: ${fcm.reason ?? 'unknown reason'}.`}
         </Text>
       );
     }

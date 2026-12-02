@@ -37,6 +37,7 @@ permissions = [
   "allow-set-push-message-listener-active",
   "allow-set-encrypted-content-allowed",
   "allow-take-push-diagnostics",
+  "allow-is-fcm-available",
   "allow-is-ignoring-battery-optimizations",
   "allow-request-ignore-battery-optimizations",
   "allow-list-distributors",

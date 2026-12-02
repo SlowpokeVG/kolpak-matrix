@@ -50,8 +50,9 @@ server.
   "Troubleshooting" for Google Workspace accounts).
 - Docker with `docker compose` on the homeserver (or any server the homeserver can reach).
 - The reverse proxy that already serves the homeserver over HTTPS (nginx or Caddy below).
-- A Kolpak Android build made with the Firebase file from step 2. The builds made so far are
-  the "FOSS" kind and cannot use Firebase.
+- A Kolpak Android build made with the Firebase file from step 2. Builds without it are the
+  "FOSS" kind and cannot use Firebase; the GitHub workflow makes the Firebase kind by itself
+  once the repository has the file, as a secret or committed (step 2).
 
 ## 1. Firebase: a project and the Android app
 
@@ -82,27 +83,29 @@ src-tauri/gen/android/app/google-services.json
 
 and the Android build must be made **without** `SABLE_FOSS=1`. With the file there and that
 variable unset, the build applies Google's Firebase plugin and includes Kolpak's Firebase
-receiver (`src-tauri/gen/android/app/build.gradle.kts`, last lines). With `SABLE_FOSS=1`, as
-the GitHub workflow `.github/workflows/build.yml` sets it today for the Android job, the file is
-ignored and the app has no Firebase. So for Firebase builds that line goes, and the workflow
-needs the file (see below).
+receiver (`src-tauri/gen/android/app/build.gradle.kts`, last lines). With `SABLE_FOSS=1` the
+file is ignored and the app has no Firebase: the FOSS build, UnifiedPush only.
+
+**The GitHub workflow** (`.github/workflows/build.yml`, Android job, step "Choose the push
+flavour") chooses by itself: with a repository secret **`GOOGLE_SERVICES_JSON`** it writes the
+secret to `src-tauri/gen/android/app/google-services.json` and builds the Firebase kind; with
+the file committed there it uses that; with neither (and in pull requests from forks, which get
+no secrets) it sets `SABLE_FOSS=1` and builds the FOSS kind, as before. To add the secret:
+GitHub → the repository → Settings → Secrets and variables → Actions → **New repository
+secret**, name `GOOGLE_SERVICES_JSON`, value either the file's whole text or its base64
+(`base64 -w0 google-services.json`). The step checks that the file is for `com.klpq.kolpak`
+and stops the build with a clear message otherwise; the log line "Firebase build (FCM) for
+project kolpak-1a2b3" says which project went in. One side effect: the web part of a build
+without `SABLE_FOSS=1` also turns on location sharing (`vite.config.ts`,
+`SABLE_GEOLOCATION_ENABLED`), whose Android plugin uses Google Play services too.
 
 **Is it safe to commit?** It holds no secret: its contents (project id, app id, an API key)
 are public identifiers that end up inside every APK anyway, and Firebase's documentation calls
 them public. Firebase does advise keeping it out of *public* open-source repositories, so that
 people building their own copy do not send pushes through your project. So:
 
-- private repository: commit it;
-- public repository: keep it out of git and let the workflow write it from a repository secret,
-  for example a secret `GOOGLE_SERVICES_JSON` holding the file in base64
-  (`base64 -w0 google-services.json`) and a step before the build:
-
-  ```yaml
-  - name: Firebase configuration
-    env:
-      GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-    run: echo "$GOOGLE_SERVICES_JSON" | base64 -d > src-tauri/gen/android/app/google-services.json
-  ```
+- private repository: commit it (the workflow then needs no secret);
+- public repository: keep it out of git and use the secret.
 
 Optional hardening: the API key in the file can be restricted in the Google Cloud console
 (APIs & Services → Credentials → "Android key (auto created by Firebase)") to the Android app
@@ -236,6 +239,11 @@ In the repository's `config.json` add:
 Browsers are not affected: web push would need `webPushAppID` and a `webpush` app in Sygnal,
 which this guide does not set up.
 
+These two keys are what turns Firebase on: a Firebase build whose `config.json` has both moves
+every phone with Google Play services and the background push transport on **Auto** (the
+default) to Firebase by itself, at its next start (see "What users see"). So check Sygnal first
+(step 7, the first check, needs no phone) and only then ship the build with these keys.
+
 ## 7. Check that it works
 
 **Sygnal can talk to Firebase** (no phone needed). On the server, with
@@ -251,10 +259,12 @@ The script prints the answer and what it means. For a made-up key the good outco
 ID" in that log: either way Sygnal reached Firebase and Firebase accepted its key. `HTTP 500`
 means the service-account file or the project id is wrong.
 
-**The phone has registered.** Install the Firebase build, sign in, and in Settings →
-Notifications turn background notifications on with the **Native** transport. The app then
-registers a pusher with the homeserver. To see it, ask Synapse (admin API, with an admin's
-access token):
+**The phone has registered.** Install the Firebase build and sign in (or just open it, if it
+updated an existing install). With background notifications on and the transport on **Auto**,
+the default, the app registers with Firebase by itself; **Native** in Settings → Notifications →
+Transport Mode forces it. "Delivery Route" there then reads "matrix.klpq.io → Google
+(Firebase)", and the "Background connection" notification is gone. The app has registered a
+pusher with the homeserver. To see it, ask Synapse (admin API, with an admin's access token):
 
 ```sh
 curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
@@ -264,7 +274,10 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
 or its database: `SELECT app_id, pushkey, data FROM pushers WHERE user_name =
 '@you:klpq.io' AND kind = 'http';`. The Firebase pusher has `app_id` `com.klpq.kolpak`, a
 long `pushkey` (the phone's Firebase token, with a colon in it) and `data` with your
-`pushNotifyUrl` and `"format": "event_id_only"`.
+`pushNotifyUrl`, `"format": "event_id_only"` and `"default_payload": {"user_id":
+"@you:klpq.io"}` (Sygnal hands that to the phone with every push, so it knows the account).
+The phone's old UnifiedPush pusher (`app_id` `moe.sable.up`, a `pushkey` starting
+`https://ntfy.sh/`) is gone.
 
 **One real push, by hand.** With that pushkey, and optionally a real message of yours (room id
 from room settings → Advanced, event id from "View source" on the message):
@@ -294,8 +307,14 @@ and the notification on the phone.
   off, a Firebase push can only say "New message".
 - Phones without Google Play services keep **UnifiedPush**, as now: the built-in distributor
   with its "Background connection" notification, or a distributor app such as ntfy.
-- Each phone switches over in Settings → Notifications (the background push transport).
-  Nothing changes for the desktop and web versions.
+- Nobody has to do anything: with the transport on **Auto** (the default) each phone with
+  Google Play services moves to Firebase by itself the first time the Firebase build starts.
+  The app registers the Firebase pusher, takes the UnifiedPush one off the homeserver and stops
+  its own connection. Should Firebase fail on a phone (Google Play services that cannot reach
+  Google, say), that phone stays on UnifiedPush and tries again at the next start; should a
+  phone lose Google Play services later, it moves back to UnifiedPush. Settings →
+  Notifications → Transport Mode still offers **UnifiedPush** and **Native** (Firebase) to
+  pin one. Nothing changes for the desktop and web versions.
 
 ## Troubleshooting
 
@@ -311,6 +330,8 @@ and the notification on the phone.
 | "Quota exceeded, will retry" | Firebase rate limit; Sygnal retries by itself. |
 | Nothing in Sygnal's log when a message comes | The homeserver does not call it: no pusher (step 7), the proxy path (step 5) or Synapse's private-address rule (step 5). Synapse's own log has "Failed to push data to …". |
 | Pushes arrive but say "New message" | The notification device is off or cannot reach the homeserver; for encrypted rooms, the room key may not be on the phone yet. |
+| The phone keeps "Background connection" and "Delivery Route" names ntfy.sh | It is not using Firebase: a FOSS build (the workflow had no `GOOGLE_SERVICES_JSON`: its log says "FOSS build"), no `pushNotificationDetails` in that build's `config.json`, the transport pinned to UnifiedPush, or Firebase failed on this phone (it retries at the next start). Transport Mode → Native shows the reason. |
+| Settings say "Native push (FCM) is unavailable: …" | The reason follows: a FOSS build, a build without `google-services.json`, or a phone without (working) Google Play services. On **Auto** such a phone uses UnifiedPush. |
 | "Service account key creation is disabled" in the Firebase console | A Google Workspace organisation created after May 2024 blocks keys by default (policy `iam.managed.disableServiceAccountKeyCreation`). An organisation admin can allow it for this project, or use a personal Google account for the Firebase project. |
 
 Sygnal's own notes: [troubleshooting](https://github.com/element-hq/sygnal/blob/main/docs/troubleshooting.md),
@@ -318,36 +339,77 @@ Sygnal's own notes: [troubleshooting](https://github.com/element-hq/sygnal/blob/
 
 ## For whoever builds the app
 
-What the app side needs for this route, as of this guide:
+How the app side of this route works (search for `Kolpak` in the files named):
 
-1. **Build:** `google-services.json` in `src-tauri/gen/android/app/`, and `SABLE_FOSS` not `1`
-   (the `gms` flavour of `crates/tauri-plugin-notifications` brings Firebase Messaging and
-   `TauriFirebaseMessagingService`).
-2. **Registration:** `NotificationPlugin.proceedPushRegistration` currently sends
-   `provider == "fcm"` to UnifiedPush's embedded FCM distributor, which registers a *Web Push*
-   endpoint with FCM (VAPID, no `google-services.json`) and returns `endpoint`, `p256dh` and
-   `auth`; `enableNativePush` then takes its Web Push branch (`webPushAppID`). For Sygnal's `gcm`
-   app the registration must return the Firebase token (`FcmBridge.fetchToken`, the existing
-   `getFirebaseToken` path) when `FcmBridge.isConfigured`, without `p256dh`/`auth`, so that
-   `enableNativePush` registers `kind: "http"`, `app_id: nativePushAppID`, `pushkey: <token>`,
-   `data: { url: pushNotifyUrl, format: "event_id_only" }`.
-3. **Account in the push:** add `default_payload: { user_id }` to that pusher's `data`. Sygnal
-   merges `default_payload` into the FCM data, so `user_id` arrives at the top level, where
-   `MatrixPushPayload.parse` reads it (`showFromPush` decrypts only for `pushUserId`).
-4. **Event-id-only pushes:** `TauriFirebaseMessagingService` hands the data to
-   `UnifiedPushNotifier.showFromPush`. There, before the encrypted/plain decision:
-   `PushEventFetcher.isIdOnly(notification)` → `PushEventFetcher.fetch(context, userId, roomId,
-   eventId)` → `PushEventFetcher.fillIn(notification, fields)` (native side:
-   `src-tauri/src/push_fetch.rs`). It needs the notification device signed in.
-5. **FCM v1 data are strings:** the counts come flattened as top-level strings (`"unread": "0"`,
-   not `counts.unread`), so the "read elsewhere, cancel" check needs that form too; a full
-   (non-`event_id_only`) push would bring `content_*` strings instead of a `content` object,
-   which `isIdOnly` treats as id-only, so the event is fetched.
-6. **Time:** `onMessageReceived` has a short window (Firebase's sample: handle it within
+1. **Build.** `google-services.json` in `src-tauri/gen/android/app/` and `SABLE_FOSS` not `1`:
+   the `gms` flavour of `crates/tauri-plugin-notifications` brings Firebase Messaging,
+   `TauriFirebaseMessagingService` and the real `FcmBridge`; the workflow chooses as in step 2.
+   The FOSS flavour's `FcmBridge` always says Firebase is unavailable.
+2. **Can Firebase deliver here?** `FcmBridge.unavailableReason`: null when Firebase is
+   configured (a default `FirebaseApp`, which exists when the build had the file) and Google
+   Play services work on the phone (`GoogleApiAvailabilityLight`), otherwise why not. The
+   webview asks through the plugin command `is_fcm_available` (`NotificationPlugin.isFcmAvailable`;
+   Tauri hands it straight to the Android plugin, `build.rs` and `permissions/default.toml` of
+   the plugin only grant it).
+3. **Choice of transport.** `src/app/features/settings/notifications/androidPushTransport.ts`:
+   on **Auto**, Firebase when `pushNotificationDetails.nativePushAppID` and a valid
+   `pushNotifyUrl` are set and FCM can deliver, UnifiedPush otherwise. Nothing registers before
+   the plugin has answered. `NotificationTransportRuntimeFeature.tsx` applies the choice at every
+   start and remembers what it registered (`backgroundPushProvider`, per device); when the
+   answer changes it moves the phone: to Firebase by registering Firebase first and then taking
+   the UnifiedPush pushers off (`moveToNativePush`; if Firebase fails nothing has changed and
+   UnifiedPush stays until the next start), back by taking the Firebase pusher off and deleting
+   the token, then registering UnifiedPush (`moveToUnifiedPush`). The settings' own switch
+   (`SystemNotification.tsx`, `activateAndroidAuto`) also tries Firebase first and falls back
+   to UnifiedPush. The manual modes, and switching between modes
+   (`switchBackgroundPushTransport`: old pusher off and native unregistration, then the new
+   one), work as before.
+4. **Registration.** `NotificationPlugin.proceedPushRegistration` with `provider: "fcm"`: when
+   FCM can deliver, the Firebase token (`getFirebaseToken` → `FcmBridge.fetchToken`), answered
+   as `{ deviceToken }` without `p256dh`/`auth`, so `enableNativePush` takes its `gcm` branch.
+   With the token the plugin retires the transport before it (`retireForFcm`): the built-in
+   distributor's service stops, and with it the "Background connection" notification (its topic
+   is kept, so going back reuses the same endpoint; its replay state is not), an installed
+   distributor drops our registration, and neither the boot receiver nor the reconnect alarm
+   starts the socket again. Without a Firebase configuration it uses the embedded FCM
+   distributor (Web Push, see the end of this guide) when the build has it, and otherwise
+   rejects at once with "Native push (FCM) is unavailable: <reason>". When another transport
+   takes over later, the plugin deletes the Firebase token.
+5. **Pusher.** `enableNativePush` registers `kind: "http"`, `app_id: nativePushAppID`,
+   `pushkey: <token>`, `data: { url: pushNotifyUrl, format: "event_id_only", default_payload:
+   { user_id } }`, then takes off the pusher of a token Firebase has replaced. Sygnal merges
+   `default_payload` into the FCM data at the top level (`sygnal/gcmpushkin.py`, `_build_data`;
+   it must be an object, or Sygnal rejects the pushkey), so `user_id` arrives next to the ids and
+   `MatrixPushPayload.parse` reads it (`showFromPush` decrypts only for `pushUserId`). A token
+   that Firebase renews while the app runs (`onNewToken` → event `push-token` with
+   `provider: "fcm"`) is registered again at once.
+6. **The push.** `TauriFirebaseMessagingService.onMessageReceived` →
+   `NotificationPlugin.handleFcmMessage`, on Firebase's worker thread; dropped unless FCM is the
+   active transport. `MatrixPushPayload.fromFcmData` turns Sygnal's flat map of strings
+   (`event_id`, `room_id`, `prio` "high" or "normal", `unread`, `missed_calls`, `user_id`, and for
+   a full push `type`, `sender`, `room_name`... and the content as `content_*` strings) into the
+   shape of a UnifiedPush push: the counts back under `counts` as numbers, "normal" back to
+   Matrix's "low", the `content_*` strings left alone (no `content` object, so the event is
+   fetched). From there as for UnifiedPush (`UnifiedPushReceiver`): while the app is on screen
+   the webview takes it (the same `push-message` event, `transport: "fcm"`); otherwise
+   `UnifiedPushNotifier.showFromPush` posts it, within the call, and offers it to the webview
+   only after an "Encrypted message". A zero unread count clears the room's notification
+   (Sygnal 0.17.0 leaves a zero count out; its later versions send `"0"`).
+7. **Event-id-only pushes.** Without a `content` object (`PushEventFetcher.isIdOnly`)
+   `UnifiedPushNotifier.showFromPush` fetches the event natively before the encrypted/plain
+   decision: `PushEventFetcher.fetch(context, userId, roomId, eventId)` →
+   `PushEventFetcher.fillIn(notification, fields)` (native side: `src-tauri/src/push_fetch.rs`).
+   It needs the notification device signed in.
+8. **Time.** `onMessageReceived` has a short window (Firebase's sample: handle it within
    10 seconds). The fetch gives up after 8 s; decrypting after it (copy, notification device,
    key backup) should fit the rest, or longer work goes to WorkManager.
+9. **Not covered.** A token that Firebase renews while the app is closed reaches the homeserver
+   only at the next start (nothing native registers pushers); FCM refuses the old token
+   meanwhile, and Synapse drops that pusher. Firebase renews tokens rarely (a reinstall, cleared
+   app data, a restore to another phone), and those all end with the app being opened.
 
 An alternative that needs no Firebase project at all exists: keep the embedded FCM distributor
-(Web Push through FCM) and give Sygnal a `webpush` app (`vapid_private_key`,
-`vapid_contact_email`) with `webPushAppID` and `vapidPublicKey` in `config.json`. Its pushes are
-encrypted end to end to the phone. This guide covers the `gcm` route only.
+(Web Push through FCM; a gms build without `google-services.json`, with the transport on
+**Native**) and give Sygnal a `webpush` app (`vapid_private_key`, `vapid_contact_email`) with
+`webPushAppID` and `vapidPublicKey` in `config.json`. Its pushes are encrypted end to end to
+the phone. This guide covers the `gcm` route only.

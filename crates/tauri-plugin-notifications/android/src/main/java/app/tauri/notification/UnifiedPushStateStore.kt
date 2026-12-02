@@ -121,7 +121,12 @@ internal class UnifiedPushStateStore(private val context: Context) {
     JSONObject()
   }
 
-  fun clearRegistration(clearProvider: Boolean = false) = synchronized(REPLAY_LOCK) {
+  /**
+   * [keepEmbeddedTopic]: Kolpak: keeps the built-in distributor's topic (FCM taking over), so a
+   * later return to it reuses the same endpoint; its replay state still goes, so that return
+   * does not replay what the topic got meanwhile.
+   */
+  fun clearRegistration(clearProvider: Boolean = false, keepEmbeddedTopic: Boolean = false) = synchronized(REPLAY_LOCK) {
     prefs.edit()
       .also { if (clearProvider) it.putString("push-provider", "none") }
       .remove("push-instance")
@@ -130,7 +135,7 @@ internal class UnifiedPushStateStore(private val context: Context) {
       .remove("up-auth")
       .remove("up-distributor")
       .remove("up-vapid")
-      .remove("up-embedded-topic")
+      .also { if (!keepEmbeddedTopic) it.remove("up-embedded-topic") }
       .remove("up-replay-endpoint")
       .remove("up-replay-start")
       .remove("up-replay-completed")

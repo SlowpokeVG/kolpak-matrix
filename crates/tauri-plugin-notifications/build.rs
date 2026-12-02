@@ -28,6 +28,9 @@ const COMMANDS: &[&str] = &[
     "set_push_message_listener_active",
     "set_encrypted_content_allowed",
     "take_push_diagnostics",
+    // Kolpak: no Rust command; Tauri hands it to the Android plugin
+    // (NotificationPlugin.isFcmAvailable). Listed here for its permission only.
+    "is_fcm_available",
     "is_ignoring_battery_optimizations",
     "request_ignore_battery_optimizations",
     "list_distributors",

@@ -41,6 +41,14 @@ Kolpak's changes, all in `android/`:
   `event_id_only`): `PushEventFetcher` (JNI `nativeFetchPushEvent`,
   `src-tauri/src/push_fetch.rs`) fetches the event with the notification device's token and
   `showFromPush` fills the push in before decrypting; retries fetch again if that failed.
+- **Firebase (FCM) through Sygnal** (2026-12-02, AI/FCM-SETUP.md). In a gms build with
+  google-services.json, provider `"fcm"` answers with the Firebase token (no Web Push keys)
+  and retires the built-in distributor (`retireForFcm`: its service and notification stop,
+  its topic is kept for a way back). `handleFcmMessage` turns Sygnal's flat data into the
+  UnifiedPush shape (`MatrixPushPayload.fromFcmData`) and routes it like a UnifiedPush push.
+  `is_fcm_available` (Kotlin only, granted in `build.rs` and `permissions/default.toml`) tells
+  the webview whether Firebase works on the phone, which drives the "Auto" choice
+  (src/app/features/settings/notifications/androidPushTransport.ts).
 
 Search for `Kolpak` in `android/` for the exact places. The unit tests in `android/src/test`
 were updated to match and pass (`./gradlew :tauri-plugin-notifications:testFossDebugUnitTest`

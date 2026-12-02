@@ -11,10 +11,13 @@ import { isAndroidTauri } from '$utils/platform';
 // foreground service, and Android requires such a service to show a notification: the
 // "Background connection" entry in the shade. Its channel can be switched off in Android's
 // settings; the service keeps running and messages keep arriving. This opens that page.
+// With Firebase delivery (provider "native", AI/FCM-SETUP.md) there is no such connection,
+// and no tile.
 
 export function BackgroundConnectionTile() {
   const [backgroundPushEnabled] = useSetting(settingsAtom, 'backgroundPushEnabled');
-  if (!isAndroidTauri() || !backgroundPushEnabled) return null;
+  const [provider] = useSetting(settingsAtom, 'backgroundPushProvider');
+  if (!isAndroidTauri() || !backgroundPushEnabled || provider === 'native') return null;
   return (
     <SettingTile
       title="Hide “Background connection”"

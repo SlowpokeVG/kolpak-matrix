@@ -2,7 +2,10 @@ import { iosApp } from '$utils/platform';
 import type { IPusherRequest, MatrixClient } from '$types/matrix-sdk';
 import type { ClientConfig } from '$hooks/useClientConfig';
 import { MATRIX_UNSTABLE_MSC4174_WEBPUSH_PUSHER_KIND } from '$unstable/prefixes';
-import { getNativePushNotificationsApi } from './NativePushNotificationsApiClient';
+import {
+  type FcmAvailability,
+  getNativePushNotificationsApi,
+} from './NativePushNotificationsApiClient';
 import { pushAccount, type PushAccount } from './pushAccount';
 import { resolvePushNotifyUrl } from './PushPusherConfig';
 import { getWebPushServerSupport, removeStaleHttpPushers } from './webPushSupport';
@@ -22,16 +25,56 @@ export type NativePushRegistrationResult =
       token: null;
     };
 
-export type { NativePushNotificationsApi } from './NativePushNotificationsApiClient';
+export type {
+  FcmAvailability,
+  NativePushNotificationsApi,
+} from './NativePushNotificationsApiClient';
 
 const FIREBASE_UNCONFIGURED_PATTERN = /firebaseapp is not initialized|default firebaseapp/i;
+/** Kolpak: the plugin's answer when FCM cannot deliver here (NotificationPlugin.FCM_UNAVAILABLE). */
+const FCM_UNAVAILABLE_PATTERN = /native push \(fcm\) is unavailable/i;
 
 function describeNativePushRegistrationError(error: unknown): string {
   const detail = error instanceof Error ? error.message : String(error);
   if (FIREBASE_UNCONFIGURED_PATTERN.test(detail)) {
     return 'Native push (FCM) is unavailable: this build has no Firebase configuration (google-services.json).';
   }
+  if (FCM_UNAVAILABLE_PATTERN.test(detail)) return detail;
   return `Native push registration failed: ${detail}`;
+}
+
+/**
+ * Kolpak: whether Firebase can deliver to this phone (Android: a build with Firebase and Google
+ * Play services on the phone). Never throws: a failed question counts as no.
+ */
+export async function getFcmAvailability(): Promise<FcmAvailability> {
+  try {
+    const api = await getNativePushNotificationsApi();
+    return await api.isFcmAvailable();
+  } catch (error) {
+    return { available: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Kolpak: config.json names what a Firebase pusher needs: the Sygnal app
+ * (`pushNotificationDetails.nativePushAppID`) and a valid gateway URL (`pushNotifyUrl`, or the
+ * override from the settings). See AI/FCM-SETUP.md, step 6.
+ */
+export function isNativePushConfigured(
+  clientConfig: ClientConfig,
+  pushNotifyUrlOverride?: string
+): boolean {
+  if (!clientConfig.pushNotificationDetails?.nativePushAppID?.trim()) return false;
+  try {
+    resolvePushNotifyUrl(
+      clientConfig.pushNotificationDetails?.pushNotifyUrl,
+      pushNotifyUrlOverride
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function storeNativePushRegistration(appId: string, pushkey: string): void {
@@ -48,6 +91,28 @@ function getStoredNativePushRegistration(): { appId: string; pushkey: string } |
 function clearStoredNativePushRegistration(): void {
   localStorage.removeItem(NATIVE_PUSH_APP_ID_STORAGE_KEY);
   localStorage.removeItem(NATIVE_PUSH_PUSHKEY_STORAGE_KEY);
+}
+
+/**
+ * Kolpak: the pusher this device registered last, when the new one replaces it: Firebase
+ * renewed its token, or the route changed (Web Push to the Sygnal `gcm` app). Called after
+ * the new pusher is in place, so delivery never has a gap; a failure only leaves a pusher
+ * that the push gateway reports as gone once Firebase refuses its token.
+ */
+async function removeReplacedNativePusher(
+  mx: MatrixClient,
+  appId: string,
+  pushkey: string
+): Promise<void> {
+  const stored = getStoredNativePushRegistration();
+  if (!stored || (stored.appId === appId && stored.pushkey === pushkey)) return;
+  await mx
+    .setPusher({
+      kind: null,
+      app_id: stored.appId,
+      pushkey: stored.pushkey,
+    } as unknown as IPusherRequest)
+    .catch(() => undefined);
 }
 
 function getNativePushAppId(clientConfig: ClientConfig): string {
@@ -211,6 +276,7 @@ export async function enableNativePush(
       } as unknown as IPusherRequest);
 
       await removeStaleHttpPushers(mx, appId, [deviceDisplayName]);
+      await removeReplacedNativePusher(mx, appId, registration.p256dh);
       storeNativePushRegistration(appId, registration.p256dh);
       return { pushkey: registration.p256dh, endpoint: registration.token };
     }
@@ -233,6 +299,7 @@ export async function enableNativePush(
       append: false,
     } as unknown as IPusherRequest);
 
+    await removeReplacedNativePusher(mx, appId, registration.p256dh);
     storeNativePushRegistration(appId, registration.p256dh);
     return {
       pushkey: registration.p256dh,
@@ -241,6 +308,7 @@ export async function enableNativePush(
     };
   }
 
+  // The platform's own token: on Android Firebase's, for a Sygnal `gcm` app (AI/FCM-SETUP.md).
   const pushGatewayUrl = getPushGatewayUrl(clientConfig, pushNotifyUrlOverride);
   const appId = getNativePushAppId(clientConfig);
   await mx.setPusher({
@@ -252,11 +320,16 @@ export async function enableNativePush(
     lang: navigator.language || 'en',
     data: {
       url: pushGatewayUrl,
+      // Firebase sees ids and counts only; the phone fetches the event from the homeserver.
       format: 'event_id_only',
+      // Kolpak: Sygnal merges default_payload into the push it hands Firebase, so the phone
+      // learns which account a push is for (MatrixPushPayload.kt reads `user_id`).
+      default_payload: { user_id: mx.getSafeUserId() },
     },
     append: false,
   } as unknown as IPusherRequest);
 
+  await removeReplacedNativePusher(mx, appId, registration.token);
   storeNativePushRegistration(appId, registration.token);
   return { pushkey: registration.token, gatewayUrl: pushGatewayUrl };
 }

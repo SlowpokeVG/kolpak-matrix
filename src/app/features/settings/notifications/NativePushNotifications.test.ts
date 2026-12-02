@@ -4,6 +4,8 @@ import {
   disableNativePush,
   enableNativePush,
   ensureNativePushRegistered,
+  getFcmAvailability,
+  isNativePushConfigured,
   isNativePushPermissionGranted,
   requestNativePushPermission,
 } from './NativePushNotifications';
@@ -15,6 +17,7 @@ const nativePushApi = vi.hoisted(() => ({
   registerForPushNotifications:
     vi.fn<(vapid?: string) => Promise<{ deviceToken: string; p256dh?: string; auth?: string }>>(),
   unregisterForPushNotifications: vi.fn<() => Promise<void>>(),
+  isFcmAvailable: vi.fn<() => Promise<{ available: boolean; reason?: string }>>(),
 }));
 
 const getNativePushNotificationsApi = vi.hoisted(() =>
@@ -149,6 +152,65 @@ describe('ensureNativePushRegistered', () => {
       'Native push registration failed: SERVICE_NOT_AVAILABLE'
     );
   });
+
+  it("passes on the plugin's own reason when FCM cannot deliver here", async () => {
+    nativePushApi.isPermissionGranted.mockResolvedValue(true);
+    nativePushApi.registerForPushNotifications.mockRejectedValue(
+      'Native push (FCM) is unavailable: Google Play services are not installed on this phone'
+    );
+
+    await expect(ensureNativePushRegistered()).rejects.toThrow(
+      /^Native push \(FCM\) is unavailable: Google Play services are not installed on this phone$/
+    );
+  });
+});
+
+describe('Firebase availability', () => {
+  it("returns the plugin's answer", async () => {
+    nativePushApi.isFcmAvailable.mockResolvedValue({ available: true });
+
+    await expect(getFcmAvailability()).resolves.toEqual({ available: true });
+  });
+
+  it('counts a failed question as unavailable', async () => {
+    nativePushApi.isFcmAvailable.mockRejectedValue(new Error('Command is_fcm_available not found'));
+
+    await expect(getFcmAvailability()).resolves.toEqual({
+      available: false,
+      reason: 'Command is_fcm_available not found',
+    });
+  });
+
+  it('needs the Sygnal app id and a push gateway URL in config.json', () => {
+    expect(isNativePushConfigured(nativePushClientConfig)).toBe(true);
+    expect(
+      isNativePushConfigured({
+        pushNotificationDetails: { nativePushAppID: 'moe.sable.mobile' },
+      })
+    ).toBe(false);
+    expect(
+      isNativePushConfigured(
+        { pushNotificationDetails: { nativePushAppID: 'moe.sable.mobile' } },
+        'https://push.example/_matrix/push/v1/notify'
+      )
+    ).toBe(true);
+    expect(
+      isNativePushConfigured({
+        pushNotificationDetails: {
+          nativePushAppID: ' ',
+          pushNotifyUrl: 'https://sygnal.example/_matrix/push/v1/notify',
+        },
+      })
+    ).toBe(false);
+    expect(
+      isNativePushConfigured({
+        pushNotificationDetails: {
+          nativePushAppID: 'moe.sable.mobile',
+          pushNotifyUrl: 'https://sygnal.example/notify',
+        },
+      })
+    ).toBe(false);
+  });
 });
 
 describe('native push pusher registration', () => {
@@ -171,6 +233,69 @@ describe('native push pusher registration', () => {
         }),
       })
     );
+  });
+
+  it('registers the Firebase token for a Sygnal gcm app, with the account for the phone', async () => {
+    nativePushApi.isPermissionGranted.mockResolvedValue(true);
+    nativePushApi.registerForPushNotifications.mockResolvedValue({
+      deviceToken: 'cX1y:APA91bHPRgkF',
+    });
+
+    await enableNativePush(matrixClient as never, {
+      pushNotificationDetails: {
+        nativePushAppID: 'com.klpq.kolpak',
+        pushNotifyUrl: 'https://matrix.klpq.io/_matrix/push/v1/notify',
+      },
+    });
+
+    expect(matrixClient.setPusher).toHaveBeenCalledOnce();
+    expect(matrixClient.setPusher).toHaveBeenCalledWith({
+      kind: 'http',
+      app_id: 'com.klpq.kolpak',
+      pushkey: 'cX1y:APA91bHPRgkF',
+      app_display_name: 'Kolpak (Native Push)',
+      device_display_name: 'Pixel',
+      lang: expect.any(String),
+      data: {
+        url: 'https://matrix.klpq.io/_matrix/push/v1/notify',
+        format: 'event_id_only',
+        // Sygnal merges this into the FCM data: the phone's MatrixPushPayload reads user_id.
+        default_payload: { user_id: '@user:example.com' },
+      },
+      append: false,
+    });
+  });
+
+  it('takes the pusher of a renewed Firebase token off, after the new one is set', async () => {
+    localStorage.setItem('nativePushAppId', 'moe.sable.mobile');
+    localStorage.setItem('nativePushToken', 'old-token');
+    nativePushApi.isPermissionGranted.mockResolvedValue(true);
+    nativePushApi.registerForPushNotifications.mockResolvedValue({ deviceToken: 'new-token' });
+
+    await enableNativePush(matrixClient as never, nativePushClientConfig);
+
+    expect(matrixClient.setPusher).toHaveBeenCalledTimes(2);
+    expect(matrixClient.setPusher).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ kind: 'http', pushkey: 'new-token' })
+    );
+    expect(matrixClient.setPusher).toHaveBeenNthCalledWith(2, {
+      kind: null,
+      app_id: 'moe.sable.mobile',
+      pushkey: 'old-token',
+    });
+    expect(localStorage.getItem('nativePushToken')).toBe('new-token');
+  });
+
+  it('leaves the pusher alone when the token is the same', async () => {
+    localStorage.setItem('nativePushAppId', 'moe.sable.mobile');
+    localStorage.setItem('nativePushToken', 'native-token');
+    nativePushApi.isPermissionGranted.mockResolvedValue(true);
+    nativePushApi.registerForPushNotifications.mockResolvedValue({ deviceToken: 'native-token' });
+
+    await enableNativePush(matrixClient as never, nativePushClientConfig);
+
+    expect(matrixClient.setPusher).toHaveBeenCalledOnce();
   });
 
   it('rejects native push enablement when the app id is missing', async () => {

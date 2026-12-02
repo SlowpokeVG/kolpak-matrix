@@ -82,4 +82,33 @@ describe('describeDeliveryRoute', () => {
 
     expect(route.external).toEqual(['ntfy.sh']);
   });
+
+  it('describes Firebase through the push gateway on the homeserver host', () => {
+    const route = describeDeliveryRoute({
+      homeserverUrl: HOMESERVER,
+      // The homeserver sending web push itself does not matter to a Sygnal gcm pusher.
+      serverSendsWebPush: true,
+      gatewayUrl: 'https://matrix.example.org/_matrix/push/v1/notify',
+      endpoint: 'cX1y:APA91bHPRgkF',
+      firebase: true,
+    });
+
+    expect(deliveryRouteSummary(route)).toBe('matrix.example.org → Google (Firebase)');
+    expect(route.external).toEqual(['fcm.googleapis.com']);
+    expect(deliveryRouteDetail(route)).toBe(
+      'Only ids pass through fcm.googleapis.com: which room and event a push is for and the unread count, never the message, which the app fetches from your homeserver.'
+    );
+  });
+
+  it('names a push gateway on its own host as external too', () => {
+    const route = describeDeliveryRoute({
+      homeserverUrl: HOMESERVER,
+      serverSendsWebPush: false,
+      gatewayUrl: 'https://push.example.org/_matrix/push/v1/notify',
+      endpoint: 'cX1y:APA91bHPRgkF',
+      firebase: true,
+    });
+
+    expect(route.external).toEqual(['push.example.org', 'fcm.googleapis.com']);
+  });
 });
