@@ -6,7 +6,6 @@ import {
   DEFAULT_UNIFIED_PUSH_APP_ID,
   disableUnifiedPush,
   listenForUnifiedPushMessages,
-  removeUnifiedPushPushers,
   clearRoomNotification,
   resetUnifiedPushNotificationStateForTests,
   tryEnableUnifiedPush,
@@ -1250,31 +1249,5 @@ describe('UnifiedPushNotifications', () => {
       })
     );
     expect(unifiedPushTransport.unregisterUnifiedPushTransport).toHaveBeenCalledOnce();
-  });
-
-  it('can take the pushers off without unregistering natively (the move to Firebase)', async () => {
-    matrixClient.getPushers.mockResolvedValue({
-      pushers: [
-        {
-          app_id: 'moe.sable.up',
-          pushkey: 'https://ntfy.sh/up0123456789ab?up=1',
-          device_display_name: 'Pixel',
-          kind: 'http',
-        },
-      ],
-    });
-
-    await removeUnifiedPushPushers(matrixClient as never, {
-      pushkey: 'https://ntfy.sh/up0123456789ab?up=1',
-    });
-
-    expect(matrixClient.setPusher).toHaveBeenCalledOnce();
-    expect(matrixClient.setPusher).toHaveBeenCalledWith({
-      kind: null,
-      app_id: 'moe.sable.up',
-      pushkey: 'https://ntfy.sh/up0123456789ab?up=1',
-    });
-    // The native side already belongs to Firebase: unregistering would delete its token.
-    expect(unifiedPushTransport.unregisterUnifiedPushTransport).not.toHaveBeenCalled();
   });
 });

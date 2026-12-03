@@ -79,16 +79,9 @@ export function normalizeNotificationTransportMode(
   return supportedModes[0] ?? 'auto';
 }
 
-/**
- * `nativePushPreferred`: Kolpak: on Android, Firebase can deliver here and config.json names its
- * push gateway (androidPushTransport.ts). "Auto" then means Firebase, as in Element: the phone's
- * Google Play services hold the connection, so the app keeps none of its own. Otherwise
- * UnifiedPush (the built-in distributor or a distributor app).
- */
 export function resolvePreferredNotificationTransportProvider(
   mode: NotificationTransportMode,
-  platform: NotificationTransportPlatform,
-  nativePushPreferred = false
+  platform: NotificationTransportPlatform
 ): NotificationTransportProvider | null {
   const normalizedMode = normalizeNotificationTransportMode(mode, platform);
 
@@ -98,7 +91,7 @@ export function resolvePreferredNotificationTransportProvider(
   if (normalizedMode === 'native') return 'native';
   if (normalizedMode === 'unifiedpush') return 'unifiedpush';
   if (platform === 'web') return 'web';
-  if (platform === 'android') return nativePushPreferred ? 'native' : 'unifiedpush';
+  if (platform === 'android') return 'unifiedpush';
   if (platform === 'ios') return 'native';
   return null;
 }

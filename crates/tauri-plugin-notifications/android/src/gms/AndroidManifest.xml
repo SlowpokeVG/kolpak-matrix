@@ -1,10 +1,4 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Kolpak: FcmBridge.unavailableReason asks whether Google Play services work on the
-         phone, which needs the package visible on Android 11 and newer. -->
-    <queries>
-        <package android:name="com.google.android.gms" />
-    </queries>
-
     <application>
         <!-- Firebase Cloud Messaging Service for handling push notifications -->
         <service

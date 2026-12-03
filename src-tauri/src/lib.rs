@@ -19,7 +19,7 @@ mod notify_device;
 #[cfg(all(any(target_os = "android", test), feature = "matrix-crypto"))]
 mod push_backup;
 #[cfg(all(any(target_os = "android", test), feature = "matrix-crypto"))]
-mod push_fetch;
+mod push_http;
 #[cfg(all(any(target_os = "android", test), feature = "matrix-crypto"))]
 mod push_journal;
 #[cfg(all(any(target_os = "android", test), feature = "matrix-crypto"))]

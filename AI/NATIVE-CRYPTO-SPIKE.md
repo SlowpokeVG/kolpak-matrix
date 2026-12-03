@@ -1,5 +1,7 @@
 # Spike: all of Kolpak's encryption in native Rust (2026-12-02)
 
+> **Decided not to do (2026-12-03).** The owner chose to keep js-sdk's wasm crypto and polish the push path Kolpak inherited from Sable (local key copy, notification device, key backup fallback, retries, push journal) instead, and not to use Firebase/Sygnal either. Phase 0 below was done, minus its Firebase part (AI/HANDOFF.md, 2026-12-02 and 2026-12-03). The rest is kept as a record in case the question comes back.
+
 The question: instead of copying room keys to the push service and running a second "Kolpak notifications" device (AI/HANDOFF.md, 2026-11-26..28), move the whole client's end-to-end encryption from matrix-js-sdk's wasm OlmMachine in the webview to one native OlmMachine (matrix-sdk-crypto 0.18 on SQLite), so a push decrypts with the app's own device and store, the way Element X does.
 
 Four research tracks ran in parallel; their full reports, with file:line evidence, are in `AI/native-crypto-spike/`:

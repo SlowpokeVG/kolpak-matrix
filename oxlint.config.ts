@@ -1,7 +1,7 @@
 import { defineConfig } from 'oxlint';
 
 export default defineConfig({
-  ignorePatterns: ['src/app/generated/**/*'],
+  ignorePatterns: ['src/app/generated/**/*', 'AI/**/*'],
   options: {
     typeAware: true,
   },

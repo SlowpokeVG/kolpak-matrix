@@ -82,26 +82,4 @@ class UnifiedPushStateStoreTest {
         // Re-registering must not silently fall back to a Google-backed distributor.
         assertTrue(newStore().useEmbeddedDistributor)
     }
-
-    @Test
-    fun `FCM taking over keeps the built-in topic but forgets what it replayed`() {
-        val store = newStore()
-        val endpoint = "https://ntfy.sh/up0123456789ab?up=1"
-        store.embeddedTopic = "up0123456789ab"
-        store.endpoint = endpoint
-        store.prepareEmbeddedReplay(endpoint, freshTopic = true)
-        assertTrue(store.initializeEmbeddedReplay(endpoint, 100))
-        store.embeddedLastMessageTime = 100
-
-        store.clearRegistration(keepEmbeddedTopic = true)
-
-        val reopened = newStore()
-        assertEquals("up0123456789ab", reopened.embeddedTopic)
-        assertNull(reopened.endpoint)
-        assertEquals(0, reopened.embeddedLastMessageTime)
-        // Back on the same endpoint, only what comes after the new connection counts.
-        reopened.endpoint = endpoint
-        reopened.prepareEmbeddedReplay(endpoint, freshTopic = false)
-        assertFalse(reopened.shouldProcessEmbeddedPush(endpoint, "meanwhile", 150))
-    }
 }

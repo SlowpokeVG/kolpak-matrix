@@ -42,27 +42,4 @@ describe('NativePushNotificationsApiClient', () => {
       vapid: 'vapid-pub',
     });
   });
-
-  it('asks the Android plugin whether FCM can deliver here', async () => {
-    isAndroidTauri.mockReturnValue(true);
-    invoke.mockResolvedValueOnce({ available: false, reason: 'this is a FOSS build' });
-
-    const api = await getNativePushNotificationsApi();
-
-    await expect(api.isFcmAvailable()).resolves.toEqual({
-      available: false,
-      reason: 'this is a FOSS build',
-    });
-    expect(invoke).toHaveBeenLastCalledWith('plugin:notifications|is_fcm_available');
-  });
-
-  it('does not ask off Android', async () => {
-    isAndroidTauri.mockReturnValue(false);
-    invoke.mockClear();
-
-    const api = await getNativePushNotificationsApi();
-
-    await expect(api.isFcmAvailable()).resolves.toMatchObject({ available: false });
-    expect(invoke).not.toHaveBeenCalled();
-  });
 });

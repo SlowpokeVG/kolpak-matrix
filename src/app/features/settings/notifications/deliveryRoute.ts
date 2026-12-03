@@ -8,8 +8,6 @@ export type DeliveryRoute = {
   /** Hosts outside the homeserver's own domain. */
   external: string[];
   encrypted: boolean;
-  /** Kolpak: the push names its room and event only; the app fetches the event itself. */
-  idOnly?: boolean;
 };
 
 const hostOf = (url: string | undefined): string | undefined => {
@@ -34,30 +32,11 @@ export type DeliveryRouteInput = {
   endpoint?: string;
   /** The in-app websocket holds the connection rather than another app. */
   embedded?: boolean;
-  /**
-   * Kolpak: Firebase with a Firebase token (a Sygnal `gcm` app): the gateway packages the push,
-   * `event_id_only`, and Google's FCM delivers it. The endpoint is then a token, not a URL.
-   */
-  firebase?: boolean;
 };
 
 export function describeDeliveryRoute(input: DeliveryRouteInput): DeliveryRoute {
   const ownHost = hostOf(input.homeserverUrl);
   const gatewayHost = hostOf(input.gatewayUrl);
-
-  if (input.firebase) {
-    const external = [gatewayHost, GOOGLE_PUSH_HOST]
-      .filter((host): host is string => Boolean(host))
-      .filter((host) => host !== ownHost);
-    return {
-      packagedBy: (gatewayHost && labelHost(gatewayHost)) || 'A push gateway',
-      deliveredVia: 'Google (Firebase)',
-      external,
-      encrypted: false,
-      idOnly: true,
-    };
-  }
-
   const endpointHost = hostOf(input.endpoint);
 
   const packagedBy = input.serverSendsWebPush
@@ -84,9 +63,6 @@ export function deliveryRouteDetail(route: DeliveryRoute): string {
     return 'Every hop runs on your own infrastructure.';
   }
   const who = route.external.join(', ');
-  if (route.idOnly) {
-    return `Only ids pass through ${who}: which room and event a push is for and the unread count, never the message, which the app fetches from your homeserver.`;
-  }
   return route.encrypted
     ? `${who} relays it but cannot read it: your homeserver encrypts the push for this device.`
     : `${who} handles the notification and can read what it contains.`;

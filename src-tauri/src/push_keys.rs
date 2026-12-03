@@ -40,7 +40,7 @@ use tauri::Manager as _;
 
 use crate::notify_device::{self, Budget, DeviceReport};
 use crate::push_backup;
-use crate::push_fetch::PUSH_DEADLINE;
+use crate::push_http::PUSH_DEADLINE;
 use crate::push_journal::{
     self, AttemptLog, Failure, FailureKind, STEP_BACKUP, STEP_COPY, STEP_DEVICE,
 };

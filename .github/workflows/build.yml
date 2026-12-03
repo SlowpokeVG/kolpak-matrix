@@ -6,9 +6,6 @@ name: Build
 # number) with every installer and the APK attached, marked latest. Pull requests only build.
 # No desktop code signing and no auto-updater yet. The APK is signed with Kolpak's release
 # key from src-tauri/gen/android/signing, or with the ANDROID_KEY_* secrets when they are set.
-# With a GOOGLE_SERVICES_JSON secret (or a committed src-tauri/gen/android/app/
-# google-services.json) the APK gets Firebase push (FCM through Sygnal, AI/FCM-SETUP.md);
-# without one, and in pull requests from forks, it is the FOSS build with UnifiedPush only.
 
 on:
   push:
@@ -84,6 +81,8 @@ jobs:
     timeout-minutes: 90
     env:
       MISE_ENV: tauri
+      # UnifiedPush instead of Firebase: Kolpak has no Firebase project (AI/HANDOFF.md).
+      SABLE_FOSS: '1'
       ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -118,38 +117,6 @@ jobs:
       - name: Resolve NDK
         shell: bash
         run: echo "NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
-
-      - name: Choose the push flavour
-        shell: bash
-        env:
-          # The Firebase project's google-services.json (or its base64); empty without the secret.
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-        run: |
-          # With the Firebase configuration (the secret, or the file committed in a private
-          # repository): the gms flavour, whose Gradle build applies Google's Firebase plugin to
-          # the file (src-tauri/gen/android/app/build.gradle.kts). Without it: SABLE_FOSS=1 for
-          # the later steps, the FOSS flavour with UnifiedPush only.
-          file=src-tauri/gen/android/app/google-services.json
-          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            # The secret may hold the file as downloaded, or base64 -w0 of it.
-            if printf '%s' "$GOOGLE_SERVICES_JSON" | jq -e . > /dev/null 2>&1; then
-              printf '%s' "$GOOGLE_SERVICES_JSON" > "$file"
-            elif ! printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > "$file" 2> /dev/null; then
-              echo "GOOGLE_SERVICES_JSON is neither JSON nor base64." >&2
-              exit 1
-            fi
-          elif [ ! -f "$file" ]; then
-            echo "No GOOGLE_SERVICES_JSON secret: FOSS build, UnifiedPush only."
-            echo "SABLE_FOSS=1" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          # Google's plugin would fail later, and less clearly, on a file for another app.
-          if ! jq -e '[.client[]?.client_info.android_client_info.package_name] | index("com.klpq.kolpak")' \
-            "$file" > /dev/null 2>&1; then
-            echo "$file (from GOOGLE_SERVICES_JSON or git) is not for the app com.klpq.kolpak." >&2
-            exit 1
-          fi
-          echo "Firebase build (FCM) for project $(jq -r .project_info.project_id "$file")."
 
       - name: Setup Android signing
         shell: bash

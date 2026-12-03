@@ -33,7 +33,7 @@ use serde_json::Value;
 use tauri::Manager as _;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::push_fetch::{segment, ApiError, Homeserver, REQUEST_TIMEOUT};
+use crate::push_http::{segment, ApiError, Homeserver, REQUEST_TIMEOUT};
 use crate::push_journal::Failure;
 
 /// The push key copy's folder (push_keys.rs), where the backup key goes too.
@@ -298,7 +298,7 @@ mod tests {
     use super::*;
 
     fn soon() -> std::time::Instant {
-        std::time::Instant::now() + crate::push_fetch::PUSH_DEADLINE
+        std::time::Instant::now() + crate::push_http::PUSH_DEADLINE
     }
 
     fn temp_base(name: &str) -> PathBuf {

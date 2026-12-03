@@ -358,19 +358,6 @@ export async function disableUnifiedPush(
   mx: MatrixClient,
   options: DisableUnifiedPushOptions = {}
 ): Promise<void> {
-  await removeUnifiedPushPushers(mx, options);
-  await unregisterUnifiedPushTransport();
-}
-
-/**
- * This device's UnifiedPush pushers on the homeserver, without touching the native
- * registration. Kolpak: for the move to Firebase, where the native side has already retired
- * UnifiedPush; unregistering there would delete the new Firebase token.
- */
-export async function removeUnifiedPushPushers(
-  mx: MatrixClient,
-  options: DisableUnifiedPushOptions = {}
-): Promise<void> {
   const { appId } = resolveUnifiedPushPusherConfig(options.config);
   const pushkeys = await getUnifiedPushCleanupPushkeys(mx, appId, options.pushkey);
 
@@ -397,6 +384,8 @@ export async function removeUnifiedPushPushers(
       )
     );
   }
+
+  await unregisterUnifiedPushTransport();
 }
 
 type NotificationSettings = {

@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  mergePushConfig,
-  resolveNotificationTransport,
-  resolvePreferredNotificationTransportProvider,
-} from './NotificationTransport';
+import { mergePushConfig, resolveNotificationTransport } from './NotificationTransport';
 
 describe('resolveNotificationTransport', () => {
   it('returns no provider when background push is disabled', () => {
@@ -153,27 +149,5 @@ describe('mergePushConfig', () => {
       unifiedPushGatewayUrl: 'https://up.user.example',
       unifiedPushAppID: 'moe.sable.up',
     });
-  });
-});
-
-describe('resolvePreferredNotificationTransportProvider', () => {
-  it('makes Android "Auto" Firebase where Firebase can deliver, UnifiedPush otherwise', () => {
-    expect(resolvePreferredNotificationTransportProvider('auto', 'android', true)).toBe('native');
-    expect(resolvePreferredNotificationTransportProvider('auto', 'android', false)).toBe(
-      'unifiedpush'
-    );
-    expect(resolvePreferredNotificationTransportProvider('auto', 'android')).toBe('unifiedpush');
-  });
-
-  it('keeps a manual choice whatever Firebase can do', () => {
-    expect(resolvePreferredNotificationTransportProvider('unifiedpush', 'android', true)).toBe(
-      'unifiedpush'
-    );
-    expect(resolvePreferredNotificationTransportProvider('native', 'android', false)).toBe(
-      'native'
-    );
-    expect(resolvePreferredNotificationTransportProvider('auto', 'ios', false)).toBe('native');
-    expect(resolvePreferredNotificationTransportProvider('auto', 'web', true)).toBe('web');
-    expect(resolvePreferredNotificationTransportProvider('auto', 'desktop', true)).toBeNull();
   });
 });
